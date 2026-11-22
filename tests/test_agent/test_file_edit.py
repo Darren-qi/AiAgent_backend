@@ -129,3 +129,96 @@ class TestEditFile:
         assert r.success, r.error
         body = (self.skill._tasks_dir / self.project / "f.py").read_text()
         assert "return 100" in body and "return 2" in body
+
+
+class TestSyntaxGate:
+    """写前语法闸（2026-11-22 生产 session_1795066602864 P1）。
+
+    事故形状：edit 把 `if not SECRET_KEY:` 顶到模块层截断类体——该形状
+    ast.parse 通过（语法合法），运行时 import 才 NameError，由 F821 层拦截。
+    """
+
+    @pytest.fixture(autouse=True)
+    async def setup(self):
+        from app.agent.skills.file_operations.skill import FileOperationsSkill
+        self.skill = FileOperationsSkill()
+        self.project = f"test_syntax_{int(time.time())}"
+        yield
+        try:
+            import shutil
+            d = self.skill._tasks_dir / self.project
+            if d.exists():
+                shutil.rmtree(d)
+        except Exception:
+            pass
+
+    async def _write(self, name: str, content: str):
+        from app.agent.skills.file_operations.skill import FileOperationsSkill
+        return await FileOperationsSkill().execute(
+            operation="write", path=name, content=content,
+            task_path=self.project,
+        )
+
+    @pytest.mark.asyncio
+    async def test_write_bad_syntax_rejected(self):
+        """真语法错误（缺冒号）→ 拒绝且文件不落盘"""
+        r = await self._write("bad.py", "def f(:\n    pass\n")
+        assert not r.success
+        assert r.error_code == "SYNTAX_ERROR"
+        assert "语法错误" in str(r.error) and "保持原状" in str(r.error)
+        assert not (self.skill._tasks_dir / self.project / "bad.py").exists()
+
+    @pytest.mark.asyncio
+    async def test_write_undefined_name_rejected(self):
+        """语法合法但未定义名称（F821）→ 拒绝且文件不落盘"""
+        r = await self._write("undef.py", "print(undefined_thing)\n")
+        assert not r.success
+        assert r.error_code == "SYNTAX_ERROR"
+        assert "未定义" in str(r.error)
+        assert not (self.skill._tasks_dir / self.project / "undef.py").exists()
+
+    @pytest.mark.asyncio
+    async def test_edit_incident_shape_rejected_file_unchanged(self):
+        """复现 2026-11-22 生产事故：缩进错位 edit → 拒绝，磁盘逐字节不变"""
+        good = (
+            "import os\n\n\nclass BaseConfig:\n"
+            '    SECRET_KEY = os.environ.get("SECRET_KEY", "dev-default")\n'
+            "    SQLALCHEMY_TRACK_MODIFICATIONS = False\n"
+        )
+        w = await self._write("config.py", good)
+        assert w.success, w.error
+        # 模型的坏 new_text：if 顶格 → 截断类体（事故原形状）
+        r = await self._edit_for_syntax(
+            path="config.py",
+            old_text='    SECRET_KEY = os.environ.get("SECRET_KEY", "dev-default")',
+            new_text=(
+                '    SECRET_KEY = os.environ.get("SECRET_KEY")\n'
+                "if not SECRET_KEY:\n"
+                '    raise RuntimeError("missing")\n'
+                "    SQLALCHEMY_TRACK_MODIFICATIONS = False"
+            ),
+        )
+        assert not r.success
+        assert r.error_code == "SYNTAX_ERROR"
+        body = (self.skill._tasks_dir / self.project / "config.py").read_text()
+        assert body == good, "坏内容不得落盘，磁盘必须逐字节保持原状"
+
+    @pytest.mark.asyncio
+    async def test_edit_valid_still_succeeds(self):
+        """合法 edit 不受影响（回归）"""
+        await self._write("ok.py", "x = 1\ny = 2\n")
+        r = await self._edit_for_syntax(path="ok.py", old_text="x = 1", new_text="x = 11")
+        assert r.success, r.error
+        body = (self.skill._tasks_dir / self.project / "ok.py").read_text()
+        assert body == "x = 11\ny = 2\n"
+
+    @pytest.mark.asyncio
+    async def test_non_py_not_gated(self):
+        """非 .py 不过闸：.env 怪内容照常写入"""
+        r = await self._write(".env", "SECRET_KEY=dev\nBROKEN=（（（\n")
+        assert r.success, r.error
+
+    async def _edit_for_syntax(self, **kw):
+        from app.agent.skills.file_operations.skill import FileOperationsSkill
+        kw.setdefault("task_path", self.project)
+        return await FileOperationsSkill().execute(operation="edit", **kw)

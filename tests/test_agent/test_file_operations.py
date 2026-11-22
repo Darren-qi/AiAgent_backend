@@ -477,7 +477,7 @@ requirements.txt::Flask>=2.0.0
         project_folder = f"prefix_strip_test_{int(time.time())}"
         create_result = await self.skill.execute(
             operation="create", path=project_folder,
-            content="app/views/x.py::V", session_id=self.test_session_id)
+            content="app/views/x.py::V = 1", session_id=self.test_session_id)
         assert create_result.success
         project_name = create_result.data.get("project_name")
         project_dir = self.skill._tasks_dir / project_name
@@ -489,9 +489,10 @@ requirements.txt::Flask>=2.0.0
         assert r.success, f"带前缀 read 应成功: {r.error}"
 
         # ② 批量 files[].path 带前缀写入 → 落任务目录内，不许嵌套出同名子目录
+        # （2026-11-22 P1：占位内容须是合法 Python，裸 `Y` 会被语法闸拦截）
         r2 = await self.skill.execute(
             operation="write",
-            files=[{"path": f"{project_name}/app/views/y.py", "content": "Y"}],
+            files=[{"path": f"{project_name}/app/views/y.py", "content": "Y = 1"}],
             task_path=project_name, session_id=self.test_session_id)
         assert r2.success, r2.error
         assert (project_dir / "app" / "views" / "y.py").exists(), "前缀没剥导致嵌套写盘"
@@ -716,10 +717,11 @@ requirements.txt::Flask>=2.0.0
         assert (project_dir / "config.py").read_text(encoding="utf-8") == "CFG = 1"
 
         # 单文件失败不拖垮整批（非法路径内容的文件失败，其余成功）
+        # （P1 语法闸：占位内容须合法 Python，裸 `A` 会被拦截）
         await self.skill.execute(
             operation="write",
-            files=[{"path": "ok1.py", "content": "A"},
-                   {"path": "../escape.py", "content": "B"}],
+            files=[{"path": "ok1.py", "content": "A = 1"},
+                   {"path": "../escape.py", "content": "B = 1"}],
             task_path=project_name, session_id=self.test_session_id)
         # ../ 出任务目录应被安全检查拒绝或被规范化；两种情况都必须保证 ok1 落盘
         assert (project_dir / "ok1.py").exists(), "合法文件必须写入成功"
@@ -775,8 +777,10 @@ requirements.txt::Flask>=2.0.0
         assert create_result.success, create_result.error
         project_name = create_result.data.get("project_name")
         project_dir = self.skill._tasks_dir / project_name
-        (project_dir / "a.py").write_text("line1\nline2\nline3\n", encoding="utf-8")
-        (project_dir / "b.py").write_text("bee", encoding="utf-8")
+        # （P1 语法闸：edit 后整文件过 ast+F821，初始内容须是合法 Python）
+        (project_dir / "a.py").write_text("line1 = 1\nline2 = 2\nline3 = 3\n",
+                                          encoding="utf-8")
+        (project_dir / "b.py").write_text("bee = 1", encoding="utf-8")
 
         result = await self.skill.execute(
             operation="edit", path="a.py",
@@ -898,7 +902,7 @@ requirements.txt::Flask>=2.0.0
         write_result = await self.skill.execute(
             operation="write",
             path="new_file.py",
-            content="new content",
+            content="new_content = 1",  # P1 语法闸：须合法 Python（裸词是语法错误）
             task_path=another_project,
             session_id=session_id
         )

@@ -78,7 +78,10 @@ class SearchFilesSkill(BaseSkill):
 
     @staticmethod
     def _skip_dir(name: str) -> bool:
-        return name.startswith(".") or name in {"__pycache__", "node_modules", ".git"}
+        # 2026-11-22 P2：与文件树同源 denylist——.env 可搜（找 SECRET_KEY），
+        # .git/.venv/__pycache__ 仍跳过；不再 startswith('.') 一刀切
+        from app.agent.utils.fs import is_hidden_entry
+        return is_hidden_entry(name)
 
     def _collect_files(self, base: Path, file_glob: str | None):
         """收集待搜文件（跳过隐藏/缓存目录、二进制、超大文件）

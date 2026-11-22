@@ -22,6 +22,7 @@ TOOL_ERROR_CODES = (
     "CONSECUTIVE_FAILURE",  # 工具级连续失败熔断（阶段三）
     "RISK_DENIED",        # 风险门拒绝（APPROVAL_MODE=deny，阶段三）
     "AMBIGUOUS_SIDE_EFFECT",  # 崩溃残留的写操作无法确认是否生效（阶段八，2026-11-18）
+    "SYNTAX_ERROR",        # .py 写入前 ast.parse 拦截，坏内容不落盘（2026-11-22 生产 P1）
 )
 
 

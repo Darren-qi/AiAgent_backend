@@ -20,6 +20,18 @@ def test_thought_rules_present():
     # 反馈"读一次写一次总交替"——写后读回是浪费轮次）
     assert "不要读回确认" in THOUGHT_PROMPT
 
+    # 2026-11-22 P3：新建文件直写——续会话建 .env 时模型先 read 不存在文件、
+    # 被规则11 强制重试，白烧约 4 轮（生产 session_1795066602864 取证）
+    # 规则6：新建文件从"重写级先读全"括号里拆出，直接 write
+    assert "新建文件 → 直接 write" in THOUGHT_PROMPT
+    assert "禁止先 read/list 探测" in THOUGHT_PROMPT
+    # 规则10：清单没有 = 尚不存在 → 直写，禁止"确认"
+    assert "例外：清单没有 = 该文件尚不存在" in THOUGHT_PROMPT
+    # 规则11：文件不存在错误禁止重试读取，立即改 write
+    assert "禁止重试 read/list" in THOUGHT_PROMPT
+    # 规则13：新建前也禁止 read
+    assert "新建文件前也禁止先 read" in THOUGHT_PROMPT
+
 
 def test_thought_prompt_format_safe():
     """THOUGHT_PROMPT 必须能 format：规则里裸花括号会 KeyError。

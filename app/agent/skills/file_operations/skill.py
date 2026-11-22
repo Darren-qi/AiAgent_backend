@@ -1,11 +1,14 @@
 """File Operations Skill - 文件操作技能"""
 
+import ast
 import asyncio
 import json
 import logging
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -14,6 +17,67 @@ from typing import Any
 from app.agent.skills.core.base_skill import BaseSkill, SkillResult
 
 logger = logging.getLogger(__name__)
+
+
+def _ruff_undefined_names(path: Path, content: str) -> str | None:
+    """ruff F821 层：抓"语法合法但 import 即 NameError"的坏文件（尽力而为）。
+
+    2026-11-22 事故复盘关键实测：坏 config.py 的 `if not SECRET_KEY:` 顶到模块层
+    后 **ast.parse 是通过的**（语法合法），运行时才 NameError——纯语法闸抓不住。
+    ruff F821（未定义名称）能精确命中该形状，且对函数体前向引用/字符串注解/
+    TYPE_CHECKING/条件导入等合法形态不误报（本地实测矩阵通过）。
+
+    ruff 属 dev 依赖，生产 venv 已装（0.16.8）；进程内不可用/超时/非 0/1 退出码
+    一律降级放行（本层是 ast 之上的增强，不阻塞写入）。返回错误文案或 None。
+    """
+    try:
+        p = subprocess.run(
+            [sys.executable, "-m", "ruff", "check",
+             "--select", "F821", "--isolated", "--no-cache",
+             "--stdin-filename", str(path), "-"],
+            input=content, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=10,
+        )
+    except Exception as e:  # noqa: BLE001 - ruff 不可用即降级
+        logger.debug(f"[FileOps] ruff F821 层降级（{e}），仅 ast 闸生效")
+        return None
+    if p.returncode == 1 and "F821" in (p.stdout or ""):
+        # 取第一条 F821 的行号与名称，拼成可执行的修正文案
+        m = re.search(r"F821 Undefined name `([^`]+)`\s*\n\s*-->\s*[^:]+:(\d+)", p.stdout)
+        if m:
+            return (f"Python 未定义名称，已阻止写入（磁盘文件保持原状）: {path.name} "
+                    f"第 {m.group(2)} 行引用了未定义的 `{m.group(1)}`"
+                    f"（语法合法但 import 即 NameError）；请补 import/定义或修正"
+                    f"缩进导致的作用域错位后重新提交")
+        return (f"Python 未定义名称（F821），已阻止写入（磁盘文件保持原状）: "
+                f"{path.name}；请查看错误：{p.stdout.strip()[:300]}")
+    return None
+
+
+def _validate_python_syntax(path: Path, content: str) -> str | None:
+    """Python 写入前语法闸（2026-11-22 生产 session_1795066602864 P1）。
+
+    事故：edit 的裸 str.replace 让 new_text 缩进错位，`if not SECRET_KEY:` 被顶到
+    模块层、截断 BaseConfig 类体，工具却报 success=True、observation 判"已完成"，
+    生成的 Flask 项目 import config 即 NameError、无法启动——全仓此前无任何写后
+    校验。改为**写前**两层校验，坏内容不落盘，失败走 SkillResult(success=False,
+    error_code="SYNTAX_ERROR")，复用既有 observe 快路径 → last_error → 修正提示
+    → 失败补轮，零新管线：
+
+    1. ast.parse —— 真语法错误（缩进/括号/语法结构）；
+    2. ruff F821 —— 未定义名称（本事故形状 ast 抓不住，见 _ruff_undefined_names）。
+
+    仅 .py 过闸；.env/.json/.md 等不受约束。返回错误文案或 None。
+    """
+    if not str(path).endswith(".py"):
+        return None
+    try:
+        ast.parse(content, filename=str(path))
+    except SyntaxError as e:
+        return (f"Python 语法错误，已阻止写入（磁盘文件保持原状）: {path.name} "
+                f"第 {e.lineno} 行: {e.msg}；请修正缩进/语法后重新提交"
+                f"（edit 的 new_text 缩进必须与 old_text 所在块级一致）")
+    return _ruff_undefined_names(path, content)
 
 
 def _atomic_write_text(path: Path, content: str, encoding: str) -> None:
@@ -269,6 +333,10 @@ class FileOperationsSkill(BaseSkill):
         'requirements.txt', 'package.json', 'Cargo.toml', 'go.mod', 'go.sum',
         'Makefile', 'CMakeLists.txt', 'setup.py', 'Pipfile', 'Pipfile.lock',
         'Dockerfile', 'docker-compose.yml', 'docker-compose.yaml',
+        # 2026-11-22 P2：dotfile 后缀——否则 .gitignore/.env.example 走不进
+        # "含点即文件"兜底（startswith('.') 被排除），move/delete 启发式当目录
+        '.gitignore', '.gitattributes', '.editorconfig', '.npmrc',
+        '.dockerignore', '.env.example', '.env.local', '.flake8',
     }
 
     def _looks_like_file(self, name: str) -> bool:
@@ -840,6 +908,10 @@ class FileOperationsSkill(BaseSkill):
             if not self._is_safe_path(abs_path):
                 return SkillResult(success=False, error=f"安全检查失败：禁止写入路径 {abs_path}")
 
+            # 4. 写前语法闸（2026-11-22 生产 P1）：坏 .py 不落盘，再原子写
+            _syn_err = _validate_python_syntax(path, content)
+            if _syn_err:
+                return SkillResult(success=False, error=_syn_err, error_code="SYNTAX_ERROR")
             # 4. 创建父目录并写入文件（原子写：崩溃不留半截文件）
             _atomic_write_text(path, content, encoding)
             logger.info(f"[FileOps] 写入文件: {path}")
@@ -1004,6 +1076,10 @@ class FileOperationsSkill(BaseSkill):
                 "或显式传 replace_all=true 全部替换"))
         n = hits if replace_all else 1
         new_content = content.replace(old_text, new_text, n)
+        # 写前语法闸：坏缩进/坏语法不落盘（2026-11-22 生产 P1，见 _validate_python_syntax）
+        _syn_err = _validate_python_syntax(path, new_content)
+        if _syn_err:
+            return SkillResult(success=False, error=_syn_err, error_code="SYNTAX_ERROR")
         try:
             _atomic_write_text(path, new_content, encoding)
         except Exception as e:
@@ -1207,8 +1283,11 @@ class FileOperationsSkill(BaseSkill):
                 return SkillResult(success=False, error=f"路径是文件不是目录: {abs_path}")
 
             items = []
+            from app.agent.utils.fs import is_hidden_entry
             for item in sorted(path.iterdir(), key=lambda x: (not x.is_dir(), x.name)):
-                if item.name.startswith('.'):
+                # 2026-11-22 P2：dotfile 可见（.env/.gitignore），只隐藏编辑器级噪音；
+                # planner 规则 12 本就承诺"根目录条目含隐藏文件"，此前过滤是工具撒谎
+                if is_hidden_entry(item.name):
                     continue
                 items.append({
                     "name": item.name,

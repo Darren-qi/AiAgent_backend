@@ -272,10 +272,13 @@ class LocalStorageProvider(BaseStorageProvider):
 
     def _build_tree_recursive(self, base: Path, current: Path) -> builtins.list[dict[str, Any]]:
         """递归构建文件树"""
+        from app.agent.utils.fs import is_hidden_entry
+
         result = []
         try:
             for item in sorted(current.iterdir(), key=lambda x: (not x.is_dir(), x.name)):
-                if item.name.startswith('.'):
+                # 2026-11-22 P2：与 _walk_dir 同源 denylist（dotfile 可见）
+                if is_hidden_entry(item.name):
                     continue
                 relative = str(item.relative_to(base))
                 node = {

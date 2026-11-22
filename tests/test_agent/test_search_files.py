@@ -66,7 +66,8 @@ class TestReadPagination:
     async def test_offset_continuation(self):
         """offset 续读到文件末尾"""
         from app.agent.skills.file_operations.skill import FileOperationsSkill
-        body = "\n".join(f"line_{i}" for i in range(1, 301))
+        # （P1 语法闸：.py 内容须合法，裸 line_N 是未定义名称会被拦截）
+        body = "\n".join(f"line_{i} = {i}" for i in range(1, 301))
         await self._write("big2.py", body)
 
         r = await FileOperationsSkill().execute(

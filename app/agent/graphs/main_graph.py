@@ -52,11 +52,17 @@ def _walk_dir(base: Path, current: Path) -> list[dict[str, Any]]:
 
     文件由 file_operations skill 写到 get_tasks_dir()/<project>，
     而 StorageManager 的本地根目录指向另一处 tasks，用它构建恒为空树。
+
+    2026-11-22 P2：dotfile 可见（.env/.gitignore 显示，前端置灰），只隐藏
+    .git/.venv/__pycache__ 等编辑器级噪音——见 utils/fs.is_hidden_entry。
+    本函数同时喂运行时 project_tree SSE 与会话恢复 _build_task_tree，一处改动两处生效。
     """
+    from app.agent.utils.fs import is_hidden_entry
+
     result: list[dict[str, Any]] = []
     try:
         for item in sorted(current.iterdir(), key=lambda x: (not x.is_dir(), x.name)):
-            if item.name.startswith("."):
+            if is_hidden_entry(item.name):
                 continue
             node = {
                 "name": item.name,
@@ -1399,7 +1405,11 @@ class AgentGraph:
                 except Exception:
                     _dir_files_note = ""
             if last_error and loop_idx > 0:
-                thought_context += f"\n\n[上一步失败信息]\n错误: {last_error}\n执行结果: {last_execution_result}\n请分析失败原因，思考如何修正参数来解决问题。"
+                thought_context += (
+                    f"\n\n[上一步失败信息]\n错误: {last_error}\n执行结果: {last_execution_result}\n"
+                    "请分析失败原因，思考如何修正参数来解决问题：是参数/路径错误就修正后重试；"
+                    "若错误为\"文件不存在\"且目标是本待办要新建的产出，禁止重试读取，本轮直接 write。"
+                )
 
             # 末轮强制交付（2026-11-13 生产 todo1 取证：5 轮全在 read/list 翻文件、
             # 从未进入产出，轮次耗尽即 FAILED 且无降级 → 在最后一轮强制收敛）

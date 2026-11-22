@@ -167,12 +167,17 @@ def test_correction_hints_branch_by_code():
     h2 = p._build_correction_hints("文件不存在: a.py", "MISSING_PARAM")
     assert "MISSING_PARAM" in h2 and "先创建文件" not in h2
 
-    # 字符串兜底保留（无 code 时旧行为不回归）
+    # 字符串兜底保留（无 code 时旧行为不回归）；2026-11-22 P3：不再诱导读后写
     h3 = p._build_correction_hints("文件不存在: a.py", None)
-    assert "先创建文件" in h3
+    assert "write" in h3 and "不要先 read" in h3
+    assert "然后再读取或编辑" not in h3, "P3：旧文案诱导 read-不存在文件，必须移除"
     h4 = p._build_correction_hints("缺少 path 参数", None)
     assert "path" in h4
 
     # EXEC_FAILED 仅作最后兜底（字符串无匹配时）
     h5 = p._build_correction_hints("connection reset by peer", "EXEC_FAILED")
     assert "EXEC_FAILED" in h5
+
+    # 2026-11-22 P1：SYNTAX_ERROR code 分支（写前语法闸的修正策略）
+    h6 = p._build_correction_hints("Python 语法错误，已阻止写入", "SYNTAX_ERROR")
+    assert "SYNTAX_ERROR" in h6 and "拦截" in h6 and "顶格" in h6
