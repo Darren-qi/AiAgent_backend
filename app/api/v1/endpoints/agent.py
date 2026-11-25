@@ -194,6 +194,8 @@ async def execute_task(
     is_safe_output, warning = output_guard.check(str(result.get("result", "")))
     if not is_safe_output:
         result["result"] = output_guard.mask_sensitive(str(result.get("result", "")))
+    # 出口剥离服务端绝对路径
+    result = output_guard.mask_server_paths_deep(result)
 
     return AgentExecuteResponse(
         success=result.get("success", False),
@@ -333,7 +335,10 @@ async def execute_task_stream(
                         _schedule_persist(v)
                 except Exception:  # noqa: BLE001
                     pass
-            asyncio.create_task(queue.put(f"event: {step_type}\ndata: {json.dumps(data)}\n\n"))
+            # 出口统一剥离服务端绝对路径（实时通道；DB 落库仍存原文）
+            asyncio.create_task(queue.put(
+                f"event: {step_type}\ndata: "
+                f"{json.dumps(output_guard.mask_server_paths_deep(data))}\n\n"))
 
         # 推送开始事件
         yield f"event: start\ndata: {json.dumps({'task_id': session_id, 'task_path': task_folder})}\n\n"
@@ -417,8 +422,10 @@ async def execute_task_stream(
                     if task_folder:
                         _update_session_task_path(session_id, task_folder)
 
-                    # 最后才推送完成事件
-                    await queue.put(f"event: complete\ndata: {json.dumps(result)}\n\n")
+                    # 最后才推送完成事件（出口剥离服务端绝对路径）
+                    await queue.put(
+                        f"event: complete\ndata: "
+                        f"{json.dumps(output_guard.mask_server_paths_deep(result))}\n\n")
                 finally:
                     # 清理引用
                     task_manager.complete_task(session_id)
@@ -440,7 +447,9 @@ async def execute_task_stream(
             except Exception as e:
                 # 推送错误事件（CancelledError 已在上方被捕获，不会到达此处）
                 logger.error(f"[Agent] 任务执行异常: {e}")
-                await queue.put(f"event: error\ndata: {json.dumps({'message': str(e)})}\n\n")
+                await queue.put(
+                    f"event: error\ndata: "
+                    f"{json.dumps({'message': output_guard.mask_server_paths(str(e))})}\n\n")
                 task_manager.fail_task(session_id)
                 await _finalize_db_task(session_id, "failed", str(e))
             finally:
@@ -914,7 +923,8 @@ async def get_session(
         "data": {
             "session_id": session_id,
             "title": title,
-            "messages": messages,
+            # 回放出口剥离服务端绝对路径（execution_nodes/正文存的是原文）
+            "messages": output_guard.mask_server_paths_deep(messages),
             "file_tree": file_tree,
             "task_path": task_path,
             "context_usage": ctx_usage,

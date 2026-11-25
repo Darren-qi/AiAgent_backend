@@ -113,6 +113,7 @@
 | TC-S8-06 | 绝对路径逃逸（想写到任务目录之外/文件系统根）→ 拒绝 | test_file_operations::safe_path_check | ✅ |
 | TC-S8-07 | 阶段三·RunGuard 五道关卡：未注册→UNKNOWN_SKILL、契约缺参→MISSING_PARAM（保留"参数结构异常"文案）、结构类型错→INVALID_TYPE、未知键一期仅告警放行、路径逃逸（绝对系统路径/..//批量 files[]）与非法 URL 协议→PATH_ESCAPE | test_tool_guard（unknown/missing/type/unknown_key/path/url 6 例） | ✅ |
 | TC-S8-08 | 阶段三·熔断与审批门：连续失败≥2 第 3 次 begin 拒（CONSECUTIVE_FAILURE）、成功清零恢复；APPROVAL_MODE=deny 拒 write/exec/network（RISK_DENIED）而 read 放行、默认 auto 不拦；finish 记审计（duration_ms/error_code）供阶段六 JSONL；loader.execute 挂载点透传结构化 code | test_tool_guard（breaker/approval/loader/audit 4 例） | ✅ |
+| TC-S8-09 | ✅ 单测：服务端绝对路径出口脱敏（2026-11-25 用户反馈：过程信息出现 /www/wwwroot/aiagent/tasks/... 服务器路径，暴露部署结构有被恶意利用风险）。`OutputGuard.mask_server_paths`：任务目录绝对前缀（get_tasks_dir，本地/生产同规则）→ 相对 tasks/、服务器根前缀（/www/wwwroot//home/ubuntu//root/ 等）剥除；`mask_server_paths_deep` 递归 dict/list/tuple 键值。出口接线源码断言：SSE on_step/complete/error、get-session 回放、非流式 execute 全过脱敏；DB 与模型侧保持原文（mask 函数体内不写库）。用户示例路径脱敏后为 tasks/auto_project_... | tests/test_api/test_path_mask.py 10 例（前缀剥除×3/相对路径不动/空值/deep 递归/出口接线×4/不写库） | ✅ 2026-11-25 本地 10 passed |
 
 ## S9 上下文预算（长对话不爆内存、关键信息不丢）
 
