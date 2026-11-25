@@ -205,6 +205,7 @@
 | 编号 | 用例：做什么 → 预期 | 自动化 | 状态 |
 |---|---|---|---|
 | TC-S17-01 | 折叠动作行表头"读取文件"+摘要只带对象（posts.py），不同格再写一遍"读取文件"；思考/计划/完成行摘要留空 | 前端无测试框架 → build 后人工目视 StepItem 折叠行 | 🟡 |
+| TC-S17-02 | 一次出错回复只渲染 1 张 AI 助手框：终态 error 事件与断流合成 error 两条路径均 `.process-card===1`、卡头「出错」徽标、错误文本在框内步骤、无独立 `.error-bubble`；实现=emitRunError 单卡漏斗（runErrorEmitted 防双发）+ agent.js 终态 error/超时只走 onError 单路径 + live 卡身份失效回扫 findLiveCard | AiAgent_front/pw_error_single_card.mjs（mock SSE，本地 9/9 PASS + 截图 shot_error_single_card.png） | ✅ 2026-11-25 |
 
 ---
 
