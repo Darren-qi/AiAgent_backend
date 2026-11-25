@@ -149,6 +149,52 @@ def _extract_fail_count(text: str) -> int | None:
     return None
 
 
+def _read_files_snapshot(paths, task_path: str | None, cap: int = 3500) -> str:
+    """重复读跳过时从磁盘回注文件内容（纯函数倾向，供测试）。
+
+    P0（2026-11-25 生产 session_1795066602864）：duplicate_read 守卫的前提
+    "内容仍在上下文"会被 ContextManager 的 step 级 masking/长循环折叠打破——
+    模型实际已看不到旧观察里的文件内容，却被禁读，14 轮里 4 轮空转直至
+    预算耗尽（原话："我实际上并没有看到 test_main.py 的完整内容"）。
+    跳过执行照旧（省一轮工具往返），但把磁盘当前内容随跳过反馈带回，
+    守卫从"断粮"变成"发干粮"。cap 对齐 ContextManager 单观察注册上限
+    （str(data) 进上下文约 4000 字符），超限截断并提示用 search_files 续查。
+    """
+    try:
+        from app.agent.skills.file_operations.skill import get_tasks_dir
+
+        base = get_tasks_dir()
+        root = (base / task_path) if task_path else base
+        parts: list[str] = []
+        total = 0
+        for rel in sorted({str(p).strip() for p in paths if str(p).strip()}):
+            clean = rel.lstrip("./")
+            cand = root / clean
+            if not cand.is_file():
+                # 允许模型带任务目录名前缀的写法（task/… 或 tasks/task/…）
+                segs = [s for s in clean.split("/") if s]
+                if task_path and segs and segs[0] in (task_path, "tasks"):
+                    cand = root / "/".join(segs[1:])
+            if not cand.is_file():
+                continue
+            try:
+                txt = cand.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            if total >= cap:
+                break
+            if total + len(txt) > cap:
+                txt = txt[: cap - total] + (
+                    "\n...[内容过长已截断：用 search_files 定位其余部分，"
+                    "或 read 带 offset/limit 分页读取]")
+            total += len(txt)
+            parts.append(f"=== {rel} ===\n{txt}")
+        return "\n\n".join(parts)
+    except Exception as e:  # 回注失败不阻塞跳过语义（降级为旧文案）
+        logger.warning("[ReadbackGuard] 文件内容回注失败(忽略): %s", e)
+        return ""
+
+
 def _norm_rel(p: str) -> str:
     """把模型给的 path 规范化为任务目录内的相对路径。
 
@@ -1911,7 +1957,8 @@ class AgentGraph:
                 _fl = ", ".join(_sd.get("files") or [])
                 _skip_note = (f"本步已跳过读取（{_sd.get('skipped')}"
                               + (f"，文件: {_fl}" if _fl else "")
-                              + "）：内容仍在上下文，无需重复读取。\n")
+                              + "）：文件当前内容已随执行结果给出"
+                                "（见 data.content），无需再读。\n")
             obs_content = _skip_note + f"完成状态: {'已完成' if observation_result.get('completed', False) else '未完成'}\n"
             obs_content += f"原因: {observation_result.get('reason', '')}\n"
             obs_content += f"建议: {observation_result.get('suggestion', '')}"
@@ -2267,18 +2314,31 @@ class AgentGraph:
             if _rp and _rp <= _seen:
                 _guard["prev_op"] = "read"
                 logger.info(f"[ReadbackGuard] 跳过重复读: {sorted(_rp)}")
+                # P0（2026-11-25）：旧观察可能已被 ContextManager 折叠/掩码，
+                # "内容仍在上下文"不再可靠——跳过时从磁盘回注内容，
+                # 模型拿到当前文件文本即可动手 edit/write，不再被断粮。
+                _snap = _read_files_snapshot(_rp, task_path)
+                _data: dict[str, Any] = {
+                    "skipped": "duplicate_read",
+                    "message": (
+                        f"已跳过重复读取（{'、'.join(sorted(_rp))}）："
+                        "文件当前内容已随本反馈重新给出（此前的观察可能已被"
+                        "上下文压缩移出）。必须本轮直接动手 edit/write 做出"
+                        "修改，再读同一文件不会推进任何进展。"
+                    ),
+                    "files": sorted(_rp),
+                }
+                if _snap:
+                    _data["content"] = _snap
+                else:
+                    _data["message"] = (
+                        f"已跳过重复读取（{'、'.join(sorted(_rp))}）："
+                        "内容回注失败（文件可能已移动/删除），用 list/search_files "
+                        "核对真实路径后直接动手 edit/write，禁止反复读取。"
+                    )
                 return {
                     "success": True,
-                    "data": {
-                        "skipped": "duplicate_read",
-                        "message": (
-                            f"已跳过重复读取（{'、'.join(sorted(_rp))}）："
-                            "内容仍在上下文，禁止再读。本待办尚未完成，"
-                            "必须本轮直接动手 edit/write 做出修改，"
-                            "再读同一文件不会推进任何进展。"
-                        ),
-                        "files": sorted(_rp),
-                    },
+                    "data": _data,
                     "error": None,
                     "action": action,
                 }

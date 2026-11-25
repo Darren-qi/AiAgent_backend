@@ -1376,7 +1376,23 @@ old_text 所在块级一致——类体/函数体内的语句不得顶格（顶�
         """
         # 如果工具执行本身失败了，直接返回未完成，不依赖 LLM 判断
         if not result.get("success", False):
-            error_msg = result.get("error", "未知错误")
+            error_msg = str(result.get("error", "未知错误"))
+            # exit_N = 进程真执行了、只是退出码非 0（如 pytest 用例失败）：
+            # 不是"工具故障/参数错误"，调整参数重试没有意义。error 已带
+            # stdout 尾部（2026-11-25 P0），反馈改为"按输出修复后重跑"，
+            # 否则模型把用例失败当工具故障反复调参空转。
+            if error_msg.startswith("exit_"):
+                logger.warning(f"[Planner] 进程退出码非 0，跳过 LLM 观察: {error_msg[:200]}")
+                return {
+                    "completed": False,
+                    "reason": f"程序已执行但退出码非 0: {error_msg}"[:3000],
+                    "suggestion": (
+                        "这不是工具故障——程序真实跑完了，按 stdout(尾部) 的"
+                        "失败清单修复代码/测试后重跑；禁止调整工具参数重试"
+                    ),
+                    "success": False,
+                    "files_mentioned": [],
+                }
             logger.warning(f"[Planner] 工具执行失败，跳过 LLM 观察: {error_msg}")
             return {
                 "completed": False,

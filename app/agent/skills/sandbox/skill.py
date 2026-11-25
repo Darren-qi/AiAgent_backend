@@ -183,10 +183,18 @@ class SandboxSkill(BaseSkill):
 
         if proc.returncode == 0:
             return SkillResult(success=True, data=data, metadata={"friendly_action": friendly})
+        # 非零退出：error 必须带 stdout 尾部（2026-11-25 生产 P0：
+        # pytest 失败时结果摘要"3 failed, 8 passed"全在 stdout，stderr 只有
+        # PytestDeprecationWarning——error 只拼 stderr 时观察快路径把
+        # "用例跑挂了"误报成"工具故障: 警告文案"，模型拿不到失败清单被迫重跑）
+        _err = f"exit_{proc.returncode}: {stderr or '无 stderr 输出'}"
+        _tail = (proc.stdout or "")[-2000:]
+        if _tail.strip():
+            _err += f"\n--- stdout(尾部) ---\n{_tail}"
         return SkillResult(
             success=False,
             data=data,
-            error=f"exit_{proc.returncode}: {stderr or '无 stderr 输出'}",
+            error=_err,
             metadata={"friendly_action": friendly},
         )
 
