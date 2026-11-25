@@ -60,6 +60,81 @@ class TestIntegratorNode:
         integrated = await integrator.integrate(state)
         assert "Python" in integrated
 
+    def test_format_todos_results_resume_no_misattribution(self):
+        """断点恢复错位回归（生产 2026-11-25 session_1795066602864）：
+        results 只含本轮执行的 todo 3，禁止按位置 zip 把失败记到 todo 1 头上。"""
+        from app.agent.graphs.nodes.integrator import Integrator
+
+        todos = [
+            {"id": 1, "title": "扫描现有后端代码结构", "status": "completed"},
+            {"id": 2, "title": "编写单元测试用例", "status": "completed"},
+            {"id": 3, "title": "运行测试套件并修复失败项", "status": "failed"},
+        ]
+        results = [
+            {"todo_id": 3, "todo_title": "运行测试套件并修复失败项",
+             "success": False, "result": {"summary": "轮次预算耗尽", "success": False}},
+        ]
+        out = Integrator()._format_todos_results(todos, results)
+        # todo 1/2 用自身 status，不得出现"扫描…失败"
+        assert "待办 1: 扫描现有后端代码结构" in out
+        assert out.split("待办 1:")[1].split("待办 2:")[0].find("❌") == -1
+        assert "完成（此前轮次）" in out
+        # todo 3 按本轮结果判失败，且 summary 从 result.result.summary 取到
+        assert "待办 3: 运行测试套件并修复失败项" in out
+        seg3 = out.split("待办 3:")[1]
+        assert "❌ 失败" in seg3
+        assert "轮次预算耗尽" in seg3
+
+    def test_format_todos_results_full_run_aligned_by_id(self):
+        """全量执行时按 id 对齐（id 与顺序不一致也不串位）。"""
+        from app.agent.graphs.nodes.integrator import Integrator
+
+        todos = [
+            {"id": 1, "title": "A", "status": "completed"},
+            {"id": 2, "title": "B", "status": "completed"},
+        ]
+        results = [
+            {"todo_id": 2, "todo_title": "B", "success": False,
+             "result": {"summary": "B挂了"}},
+            {"todo_id": 1, "todo_title": "A", "success": True,
+             "result": {"summary": "A好了"}},
+        ]
+        out = Integrator()._format_todos_results(todos, results)
+        seg1 = out.split("待办 1:")[1].split("待办 2:")[0]
+        seg2 = out.split("待办 2:")[1]
+        assert "✅ 完成" in seg1 and "A好了" in seg1
+        assert "❌ 失败" in seg2 and "B挂了" in seg2
+
+    def test_format_todos_results_pending_marked_not_executed(self):
+        """轮次上限截断：未跑到的 pending 待办如实标"本轮未执行"。"""
+        from app.agent.graphs.nodes.integrator import Integrator
+
+        todos = [
+            {"id": 1, "title": "A", "status": "completed"},
+            {"id": 2, "title": "B", "status": "pending"},
+        ]
+        results = [{"todo_id": 1, "todo_title": "A", "success": True,
+                    "result": {"summary": ""}}]
+        out = Integrator()._format_todos_results(todos, results)
+        assert "本轮未执行" in out
+        assert out.count("❌") == 0
+
+    def test_simple_summary_resume_no_misattribution(self):
+        """降级总结同样按 id 对齐（恢复执行 1/3 时不得报 0/1 且 A 失败）。"""
+        from app.agent.graphs.nodes.integrator import Integrator
+
+        todos = [
+            {"id": 1, "title": "A", "status": "completed"},
+            {"id": 2, "title": "B", "status": "completed"},
+            {"id": 3, "title": "C", "status": "failed"},
+        ]
+        results = [{"todo_id": 3, "todo_title": "C", "success": False,
+                    "result": {"summary": ""}}]
+        out = Integrator()._generate_simple_summary("任务", todos, results)
+        s = out["summary"]
+        assert "2/3" in s  # A、B 此前轮次已完成
+        assert "✅ A" in s and "✅ B" in s and "❌ C" in s
+
 
 class TestDynamicSubgraph:
     """Test DynamicSubgraph"""

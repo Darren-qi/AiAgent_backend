@@ -131,6 +131,48 @@ requirements.txt::Flask>=2.0.0
             shutil.rmtree(project_dir)
 
     @pytest.mark.asyncio
+    async def test_write_over_existing_file_returns_note(self):
+        """覆盖已存在文件须回 note（生产 2026-11-25：write 全量覆盖
+        extensions.py 冲掉 db/csrf/migrate 导入，观察者无从发现）。"""
+        project_folder = f"ow_test_{int(time.time())}"
+        create_result = await self.skill.execute(
+            operation="create", path=project_folder, content="",
+            session_id=self.test_session_id)
+        assert create_result.success
+        tp = create_result.data.get("project_name")
+
+        # 首次写：新建，不应有 note
+        r1 = await self.skill.execute(
+            operation="write", path="m.py",
+            content="import os\nVALUE = 1\n",
+            task_path=tp, session_id=self.test_session_id)
+        assert r1.success
+        assert "note" not in (r1.data or {}), f"新建不应有覆盖提示: {r1.data}"
+
+        # 覆盖且新内容更短：note 必须点名"更短/包含原有 import"
+        r2 = await self.skill.execute(
+            operation="write", path="m.py",
+            content="VALUE = 1\n",
+            task_path=tp, session_id=self.test_session_id)
+        assert r2.success
+        note = (r2.data or {}).get("note", "")
+        assert "全量覆盖已存在文件" in note, f"缺覆盖提示: {r2.data}"
+        assert "更短" in note and "import" in note, f"短覆盖未警示丢 import: {note}"
+
+        # 覆盖但内容相同：不应报 note（幂等重写不吓唬观察者）
+        r3 = await self.skill.execute(
+            operation="write", path="m.py",
+            content="VALUE = 1\n",
+            task_path=tp, session_id=self.test_session_id)
+        assert r3.success
+        assert "note" not in (r3.data or {}), f"同内容重写不应有提示: {r3.data}"
+
+        import shutil
+        project_dir = self.skill._tasks_dir / tp
+        if project_dir.exists():
+            shutil.rmtree(project_dir)
+
+    @pytest.mark.asyncio
     async def test_read_file(self):
         """测试读取文件"""
         # 先创建并写入文件

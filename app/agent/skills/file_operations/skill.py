@@ -912,6 +912,23 @@ class FileOperationsSkill(BaseSkill):
             _syn_err = _validate_python_syntax(path, content)
             if _syn_err:
                 return SkillResult(success=False, error=_syn_err, error_code="SYNTAX_ERROR")
+            # 4. 覆盖已存在文件检测（2026-11-25 生产 P1）：write 是全量覆盖，
+            # 模型重写 extensions.py 时把 db/csrf/migrate 导入冲掉，pytest 收集
+            # 即 ImportError。返回 note 让观察者能抓住"覆盖丢内容"风险。
+            _overwrite_note = None
+            if path.exists():
+                try:
+                    _old = path.read_text(encoding=encoding)
+                    if _old and _old != content:
+                        _shrunk = len(content) < len(_old)
+                        _overwrite_note = (
+                            f"全量覆盖已存在文件 {rel_write_path}（原 {len(_old)} 字节 → "
+                            f"新 {len(content)} 字节）"
+                            + ("——新内容更短，确认已包含原有全部 import/定义！"
+                               if _shrunk else "，请确认已包含原有必要内容")
+                        )
+                except Exception:
+                    pass
             # 4. 创建父目录并写入文件（原子写：崩溃不留半截文件）
             _atomic_write_text(path, content, encoding)
             logger.info(f"[FileOps] 写入文件: {path}")
@@ -951,9 +968,12 @@ class FileOperationsSkill(BaseSkill):
                 except Exception as e:
                     logger.debug(f"[FileOps] 记录文件失败: {e}")
 
+            _data = {"path": str(path), "size": len(content), "project_name": project_folder}
+            if _overwrite_note:
+                _data["note"] = _overwrite_note
             return SkillResult(
                 success=True,
-                data={"path": str(path), "size": len(content), "project_name": project_folder},
+                data=_data,
                 metadata={"operation": "write", "task_path": project_folder}
             )
         except Exception as e:

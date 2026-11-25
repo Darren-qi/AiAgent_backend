@@ -182,19 +182,74 @@ class Integrator(LLMChatMixin):
         # 降级：生成简单总结
         return self._generate_simple_summary(task, todos, results)
 
+    @staticmethod
+    def _match_result(
+        todo: dict[str, Any],
+        results: list[dict[str, Any]],
+        results_by_id: dict[str, dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """按 todo_id 对齐本轮结果（id 缺失/类型不一时退回标题匹配）。"""
+        tid = todo.get("id")
+        if tid is not None:
+            hit = results_by_id.get(str(tid))
+            if hit is not None:
+                return hit
+        title = str(todo.get("title") or "").strip()
+        if title:
+            for r in results:
+                if str(r.get("todo_title") or "").strip() == title:
+                    return r
+        return None
+
+    @staticmethod
+    def _todo_status_line(
+        todo: dict[str, Any],
+        result: dict[str, Any] | None,
+    ) -> tuple[str, str]:
+        """返回 (状态行, 结果摘要)。
+
+        - 本轮有结果 → 以结果 success 为准；
+        - 本轮没跑到的待办（断点恢复时 results 只含本轮执行项）→ 回退
+          待办自身 status，绝不能按位置 zip 把别的待办的失败扣到它头上
+          （2026-11-25 生产：恢复执行只跑了 todo 3，汇总却报"待办 1 扫描
+          执行失败"，LLM 据此编出"后续工作尚未开展"）。
+        """
+        if result is not None:
+            success = result.get("success", False)
+            # summary 嵌在 result.result 下（all_results 条目结构），外层没有
+            nested = result.get("result")
+            summary = ""
+            if isinstance(nested, dict):
+                summary = str(nested.get("summary") or "")
+            summary = summary or str(result.get("summary") or "")
+            status = "✅ 完成" if success else "❌ 失败"
+            return status, summary
+
+        st = str(todo.get("status") or "").lower()
+        if st in ("completed", "complete", "done", "success"):
+            return "✅ 完成（此前轮次）", ""
+        if st in ("failed", "fail", "error"):
+            return "❌ 失败", ""
+        # pending/in_progress：本轮未执行（轮次上限截断等），如实标注
+        return "⏭️ 本轮未执行", ""
+
     def _format_todos_results(
         self,
         todos: list[dict[str, Any]],
         results: list[dict[str, Any]]
     ) -> str:
-        """格式化待办和结果"""
-        parts = []
+        """格式化待办和结果（按 todo_id 对齐，禁止按位置 zip）。"""
+        results_by_id: dict[str, dict[str, Any]] = {}
+        for r in results:
+            tid = r.get("todo_id")
+            if tid is not None:
+                results_by_id[str(tid)] = r
 
-        for i, (todo, result) in enumerate(zip(todos, results), 1):
+        parts = []
+        for i, todo in enumerate(todos, 1):
             title = todo.get("title", f"待办 {i}")
-            success = result.get("success", False)
-            status = "✅ 完成" if success else "❌ 失败"
-            summary = result.get("summary", "")
+            result = self._match_result(todo, results, results_by_id)
+            status, summary = self._todo_status_line(todo, result)
 
             parts.append(f"待办 {i}: {title}")
             parts.append(f"  状态: {status}")
@@ -256,18 +311,32 @@ class Integrator(LLMChatMixin):
         results: list[dict[str, Any]]
     ) -> dict[str, Any]:
         """生成简单的总结（降级方案）"""
-        completed = sum(1 for r in results if r.get("success", False))
-        total = len(results)
+        # 按 todo_id 对齐（与 _format_todos_results 同因：恢复执行时
+        # results 只含本轮待办，位置 zip 会把失败错记到未执行的待办头上）
+        results_by_id: dict[str, dict[str, Any]] = {}
+        for r in results:
+            tid = r.get("todo_id")
+            if tid is not None:
+                results_by_id[str(tid)] = r
+
+        lines = []
+        completed = 0
+        for todo in todos:
+            title = todo.get("title", "")
+            result = self._match_result(todo, results, results_by_id)
+            status_text, _ = self._todo_status_line(todo, result)
+            if status_text.startswith("✅"):
+                completed += 1
+            mark = "✅" if status_text.startswith("✅") else (
+                "❌" if status_text.startswith("❌") else "⏭"
+            )
+            lines.append(f"{mark} {title}")
+        total = len(todos)
 
         # 生成总结
-        summary = f"✅ 任务完成\n\n"
+        summary = "✅ 任务完成\n\n"
         summary += f"已完成 {completed}/{total} 个待办事项。\n\n"
-
-        for i, (todo, result) in enumerate(zip(todos, results), 1):
-            title = todo.get("title", "")
-            success = result.get("success", False)
-            status = "✅" if success else "❌"
-            summary += f"{status} {title}\n"
+        summary += "\n".join(lines) + "\n"
 
         # 降级建议：宁缺毋滥——不编造与任务无关的通用建议（用户宗旨：简洁、不给废话）
         suggestions = []
