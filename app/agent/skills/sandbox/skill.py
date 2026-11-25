@@ -91,8 +91,8 @@ class SandboxSkill(BaseSkill):
                 error=(
                     "缺少参数：沙箱只收两种参数之一——\n"
                     '  code = 要执行的 Python 源码（"print(1+1)"）\n'
-                    '  file = 任务目录内某文件的路径（"app.py"，只写不执行）\n'
-                    "不支持 exec/command/shell 等其它参数；服务器未安装 node/npm，"
+                    '  file = 任务目录内脚本的相对路径（"tests/test_x.py"，运行它，不是写入）\n'
+                    "不支持 exec/command/shell/workdir 等其它参数；服务器未安装 node/npm，"
                     "无法运行 JS/构建命令，请改为用 file 参数写入文件"
                 ),
             )

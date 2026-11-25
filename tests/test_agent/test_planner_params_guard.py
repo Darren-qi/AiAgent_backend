@@ -181,3 +181,47 @@ def test_correction_hints_branch_by_code():
     # 2026-11-22 P1：SYNTAX_ERROR code 分支（写前语法闸的修正策略）
     h6 = p._build_correction_hints("Python 语法错误，已阻止写入", "SYNTAX_ERROR")
     assert "SYNTAX_ERROR" in h6 and "拦截" in h6 and "顶格" in h6
+
+
+# === A1（2026-11-25 生产 session_1795066602864）：执行期规划注入技能 schema ===
+
+def test_execute_schema_block_includes_sandbox_keys():
+    """执行期 schema 块含 sandbox 的 code/file 键名，且不泄 command。"""
+    p = Planner()
+    block = p._execute_skill_schema_block()
+    assert "sandbox" in block and "code" in block and "file" in block
+    # 紧凑行只列键名，不把 command/exec 当合法键展示
+    assert "command" not in block.split("调用须知")[0].split("sandbox:")[0]
+    # file_operations 全量段仍在（阶段四试点不回归）
+    assert "operation" in block
+
+
+def test_compact_line_renders_param_keys():
+    p = Planner()
+    line = p._compact_skill_params_line("sandbox")
+    assert line.startswith("- sandbox:")
+    assert "code" in line and "file" in line
+    # 未注册技能返回空串，不阻塞
+    assert p._compact_skill_params_line("no_such_skill") == ""
+
+
+def test_planning_prompt_has_sandbox_examples():
+    """活路径 prompt（plan_action_with_feedback 的 f-string 模板源）含 sandbox 正误示例。
+
+    模块级 PLANNING_PROMPT 属 plan_action 死路径（零调用方），此处只断言
+    活路径用到的示例文案在源码模板中（双花括号转义形态）。
+    """
+    import inspect
+    src = inspect.getsource(Planner.plan_action_with_feedback)
+    assert "sandbox 运行测试/脚本示例" in src
+    assert '"command": "pytest"' in src  # ❌ 示例
+    assert '"file": "tests/test_models.py"' in src  # ✅ 示例
+    assert "禁止 command/exec/workdir" in src
+
+
+def test_schema_block_not_in_plan_stage():
+    """stage=plan 早期规划不注入 sandbox schema（test_skill_whitelist 契约）。"""
+    p = Planner()
+    # plan 阶段技能清单本身不含 sandbox
+    plan_names = p._get_skill_list_str(stage="plan")
+    assert "sandbox" not in plan_names

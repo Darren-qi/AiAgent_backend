@@ -163,6 +163,23 @@ code_generator 会自动写入文件，参数格式：
 - `old_text`/`new_text`/`replace_all`: edit 局部替换（old_text 必须与文件逐字一致且唯一；命中多处才传 replace_all=true）
 - `offset`/`limit`: read 分页（默认读前 200 行；大文件按需指定 offset 续读）
 
+### 运行测试/脚本 → 使用 sandbox
+**需要实际执行 Python 代码或跑测试时用 sandbox，只支持 code/file 二选一：**
+- `code`: 要执行的完整 Python 源码
+- `file`: 任务目录内脚本的相对路径（运行它，不是写入它）
+- `timeout`: 超时秒数（可选，默认 30，最大 60）
+- **不支持 command/exec/workdir/cwd 等键**——传了会被判"计划参数无效"
+
+**运行测试文件（正确）：**
+动作: sandbox
+参数: {"file": "tests/test_models.py", "timeout": 30}
+原因: 实跑测试拿真实结果
+
+**执行代码片段（正确）：**
+动作: sandbox
+参数: {"code": "import app; print('ok')"}
+原因: 验证模块可导入
+
 ### 示例
 
 **写入简单文件：**
@@ -194,6 +211,8 @@ code_generator 会自动写入文件，参数格式：
 ❌ 用 file_operations 写复杂的代码文件（应该用 code_generator）
 ❌ 参数: {"filename": "app.py", "content": "..."}（参数名错误，应该用 path）
 ❌ 参数: operation: write, path: app.py, content: ...（不是 JSON 格式）
+❌ 参数: {"command": "pytest", "workdir": "..."}（sandbox 不支持 command/workdir，测试用 file=脚本相对路径）
+❌ 参数: {"exec": "print(1)", "timeout": 30}（exec 不是合法键，代码片段用 code）
 
 ## 目标文件（必须输出）
 - 列出**本轮**动作会创建或修改的文件（相对任务目录的路径，含扩展名），逗号分隔，最多3个
@@ -649,6 +668,11 @@ class Planner(LLMChatMixin):
             动作配置 {action, params, reason}
         """
         skill_list = self._get_skill_list_str(stage="execute")
+        # 执行期规划注入紧凑参数 schema（生产 session_1795066602864：
+        # 无反馈路径此前零 schema 注入，模型自造 command/workdir 键）
+        schema_block = self._execute_skill_schema_block()
+        if schema_block:
+            skill_list = f"{skill_list}\n\n{schema_block}"
 
         prompt = PLANNING_PROMPT.format(
             task=task,
@@ -750,6 +774,62 @@ class Planner(LLMChatMixin):
             logger.warning("[Planner] 渲染 %s 参数段失败: %s", skill_name, e)
             return ""
 
+    def _compact_skill_params_line(self, skill_name: str) -> str:
+        """紧凑一行：技能名 + 参数键名（无描述），供执行期规划批量注入。
+
+        生产 session_1795066602864 教训：prompt 只发"名称+一句话"时，
+        模型给 sandbox 自造 command/workdir 键。紧凑行 token 便宜，
+        每轮全量注入也扛得住；渲染失败返回空串不阻塞规划。
+        """
+        try:
+            meta = get_loader().get_metadata(skill_name)
+            if not meta:
+                return ""
+            props = ((meta.parameters or {}).get("properties")) or {}
+            if not props:
+                return f"- {skill_name}: 无参数"
+            keys = " | ".join(props.keys())
+            return f"- {skill_name}: {keys}"
+        except Exception as e:  # noqa: BLE001 - 渲染失败不阻塞规划
+            logger.warning("[Planner] 渲染 %s 紧凑参数行失败: %s", skill_name, e)
+            return ""
+
+    # 执行期规划每轮注入的紧凑 schema 技能集（热点技能；全量见 _render_skill_params）
+    _SCHEMA_HOT_SKILLS = (
+        "sandbox", "file_operations", "code_generator",
+        "search_files", "http_client",
+    )
+
+    def _execute_skill_schema_block(self) -> str:
+        """执行期规划的技能参数块：紧凑键名行 + sandbox/file_operations 兲量段。
+
+        只在 stage=execute 的规划注入；stage=plan 早期规划不注入
+        （test_skill_whitelist 契约：plan 阶段不出现 sandbox）。
+        """
+        try:
+            loader = get_loader()
+            # get_by_stage("execute") = stage=execute + both（规划期可用集）
+            names = [m.name for m in loader.get_by_stage("execute")]
+        except Exception:  # noqa: BLE001 - 拿不到清单退回热点集
+            names = list(self._SCHEMA_HOT_SKILLS)
+        if not names:
+            names = list(self._SCHEMA_HOT_SKILLS)
+        lines = [
+            ln for ln in (
+                self._compact_skill_params_line(n) for n in sorted(set(names))
+            ) if ln
+        ]
+        if not lines:
+            return ""
+        block = "各技能参数键（参数必须是 JSON 对象，键名只能用下面列出的）:\n" + "\n".join(lines)
+        # 热点技能补全量段（含调用须知）；sandbox 必带——事故技能
+        for hot in ("sandbox", "file_operations"):
+            if hot in names:
+                doc = self._render_skill_params(hot)
+                if doc:
+                    block += "\n" + doc
+        return block
+
     async def plan_action_with_feedback(
         self,
         task: str,
@@ -779,6 +859,10 @@ class Planner(LLMChatMixin):
         """
         # todos 已建 → 执行期（阶段四：执行期全量注入）
         skill_list = self._get_skill_list_str(stage="execute")
+        # 每轮注入紧凑参数 schema（首轮就见键名，不等出错 JIT）
+        schema_block = self._execute_skill_schema_block()
+        if schema_block:
+            skill_list = f"{skill_list}\n\n{schema_block}"
 
         # 如果有错误，在 prompt 中添加错误反馈
         feedback_section = ""
@@ -804,6 +888,7 @@ class Planner(LLMChatMixin):
 
         # 阶段四试点：file_operations 参数段从 frontmatter 渲染（唯一权威）
         file_ops_doc = self._render_skill_params("file_operations")
+        sandbox_doc = self._render_skill_params("sandbox")
         prompt = f"""基于你的思考，制定具体的执行动作。
 
 ## 用户任务
@@ -824,8 +909,10 @@ title: {todo.get("title", "")}
 1. 动作名称必须是上面列表中的有效名称
 2. **参数必须完整且具体**:
 {file_ops_doc}
+{sandbox_doc}
    - http_client: 必须包含 url
    - code_generator: 必须包含 requirements/language
+   - sandbox: 必须包含 code 或 file 之一（二选一）；禁止 command/exec/workdir
 3. 如果上一步失败，必须修正对应的参数
 4. **目标文件必须列出**：本轮动作会创建或修改的文件路径（相对任务目录，含扩展名），最多3个；本待办其余文件在后续轮次计划中列出；不产出文件写"无"。新功能=新文件，禁止为"新增功能"覆盖已有文件
 5. **测试/脚本必须实跑**：待办涉及测试或可执行脚本时，写完后必须规划 sandbox 动作（file=脚本相对路径）运行它；测试不通过就把错误带回下一步修复，不能只写不跑
@@ -837,6 +924,12 @@ title: {todo.get("title", "")}
 ✅ 正确（互不依赖的多个文件批量并发建完，替代逐文件多轮）: {{"operation": "write", "files": [{{"path": "config.py", "content": "..."}}, {{"path": "app/__init__.py", "content": "..."}}]}}
 ❌ 错误: {{"operation": "write", "path": "@app.route('/')", "content": "..."}}
 ❌ 错误: {{"operation": "write", "path": "def index()", "content": "..."}}
+
+## sandbox 运行测试/脚本示例（正确 vs 错误）
+✅ 正确: {{"file": "tests/test_models.py", "timeout": 30}}（实跑测试文件）
+✅ 正确: {{"code": "import app; print('ok')"}}（执行代码片段）
+❌ 错误: {{"command": "pytest", "workdir": "..."}}（不支持 command/workdir，测试用 file=脚本相对路径）
+❌ 错误: {{"exec": "print(1)", "timeout": 30}}（exec 不是合法键，代码片段用 code）
 
 ## 输出格式（严格按此格式）
 ```
