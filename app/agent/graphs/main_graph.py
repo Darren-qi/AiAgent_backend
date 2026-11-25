@@ -85,6 +85,33 @@ def _walk_dir(base: Path, current: Path) -> list[dict[str, Any]]:
 # 根目录/子目录因此错乱、后续按子目录读取全部失败。
 _PROJECT_SEG_RE = re.compile(r"^(?:auto_project|app|project)_\d+$")
 
+# 任务文本承诺种子的扩展名白名单（A4，2026-11-25 生产 session_1795066602864）：
+# 散文里的点号片段（e.g. 的 g、域名 example.com 的 com、版本号）不得进承诺集——
+# 假"任务提到的文件未生成"会逼模型补根本不需要的文件、白烧轮次。
+_SEED_EXT_ALLOW = frozenset({
+    "py", "js", "ts", "tsx", "vue", "json", "md", "txt", "yml", "yaml",
+    "html", "css", "scss", "toml", "ini", "cfg", "sh", "sql",
+})
+_SEED_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_/.])([A-Za-z0-9_\-]+(?:/[A-Za-z0-9_\-]+)*\.[a-z][a-z0-9]{0,7})(?![A-Za-z0-9_])"
+)
+
+
+def _seed_files_from_task_text(text: str) -> list[str]:
+    """从任务文本提取硬承诺文件种子（纯函数，供测试）。
+
+    收录规则（保守：带路径的多收、散文点号不收）：
+    - 带 `/` 的路径形态必收（如 src/App.vue、config/nginx.conf）；
+    - 裸 ``word.ext`` 须扩展名在 _SEED_EXT_ALLOW 白名单——``e.g.``、
+      域名、版本号等散文点号不在白名单，直接排除。
+    存在性仍由 _check_promised_files 按磁盘判定，本函数只管"入不入集"。
+    """
+    out: list[str] = []
+    for m in _SEED_FILE_RE.findall(str(text or "")):
+        if "/" in m or m.rsplit(".", 1)[-1] in _SEED_EXT_ALLOW:
+            out.append(m)
+    return out
+
 
 def _norm_rel(p: str) -> str:
     """把模型给的 path 规范化为任务目录内的相对路径。
@@ -1040,10 +1067,7 @@ class AgentGraph:
         # 就宣布完成），种子化进承诺集，收尾时由兜底检查强制补齐。
         try:
             _task_text = str(getattr(state, "task", "") or "")
-            _seed_files = re.findall(
-                r"(?<![A-Za-z0-9_/.])([A-Za-z0-9_\-]+(?:/[A-Za-z0-9_\-]+)*\.[a-z][a-z0-9]{0,7})(?![A-Za-z0-9_])",
-                _task_text,
-            )
+            _seed_files = _seed_files_from_task_text(_task_text)
             if _seed_files:
                 _pf0 = state.context.setdefault("_promised_files", [])
                 for _f in _seed_files:
@@ -1404,6 +1428,26 @@ class AgentGraph:
                         thought_context += _dir_files_note
                 except Exception:
                     _dir_files_note = ""
+            # 【本任务已承诺产出文件】注入（A4，2026-11-25）：种子+目标文件+
+            # 观察 files 累积的承诺集每轮回显，让模型看到已承诺什么——
+            # 已在现有清单中的无需再提、本待办不新增文件就不要点名，
+            # 降低"思考里点名但从不产出"造成的假缺失拦截。
+            try:
+                _pf_inject = sorted({
+                    str(f).strip()
+                    for f in (state.context.get("_promised_files") or [])
+                    if str(f).strip()
+                })
+                if _pf_inject:
+                    _promised_note = (
+                        "\n\n【本任务已承诺产出文件】\n" + "\n".join(_pf_inject)
+                        + "\n（已在【任务目录现有文件】中的无需再提；"
+                        "本待办不新增文件就不要在思考/计划/目标文件里点名）"
+                    )
+                    _dir_files_note += _promised_note
+                    thought_context += _promised_note
+            except Exception:
+                pass
             if last_error and loop_idx > 0:
                 thought_context += (
                     f"\n\n[上一步失败信息]\n错误: {last_error}\n执行结果: {last_execution_result}\n"

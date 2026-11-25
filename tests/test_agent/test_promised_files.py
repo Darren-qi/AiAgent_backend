@@ -49,8 +49,7 @@ def test_miss_message_puts_task_dir_first():
     """观察缺件文案（2026-11-14 第三次迭代）：句首说本步状态 + 缺件问题，
     不得以待办状态断言开头（用户：过程里总写"待办未完成"易被误读成本步失败）；
     仍带任务目录查找根（2026-11-13：相对路径易被误读成"没带任务目录"）。"""
-    from pathlib import Path as _P
-    src = (_P(__file__).parent.parent.parent / "app" / "agent" / "graphs" / "main_graph.py").read_text(encoding="utf-8")
+    src = (Path(__file__).parent.parent.parent / "app" / "agent" / "graphs" / "main_graph.py").read_text(encoding="utf-8")
     assert "本步操作已成功，但" in src and "对照任务目录 {_tp} 按相对路径检查，以下承诺产出文件尚未创建: " in src, \
         "缺件文案句首必须是本步状态+缺件问题，且带任务目录查找根"
     assert "本待办未完成" not in src, "缺件文案不得再写待办状态断言（2026-11-14：歧义）"
@@ -63,3 +62,34 @@ def test_slashed_path_found_after_move(tmp_path: Path):
     (tmp_path / "backend" / "app" / "extensions.py").write_text("")
     missing = _check_promised_files(["app/extensions.py"], None, None, tmp_path)
     assert missing == [], f"已归类到 backend/app/ 不应报缺失: {missing}"
+
+
+# === A4（2026-11-25 生产 session_1795066602864）：任务文本种子收紧 ===
+
+def test_seed_skips_prose_and_version_dots():
+    """散文点号（e.g./域名/版本号）不入承诺集，防假缺失拦截。"""
+    from app.agent.graphs.main_graph import _seed_files_from_task_text
+    assert _seed_files_from_task_text("版本 1.2.3 已发布，见 docs 示例 e.g. 用法") == []
+    assert _seed_files_from_task_text("访问 example.com 获取说明") == []
+
+
+def test_seed_takes_real_code_files():
+    from app.agent.graphs.main_graph import _seed_files_from_task_text
+    got = _seed_files_from_task_text("创建 README.md 和 src/App.vue，配置放 config/nginx.conf")
+    assert "README.md" in got
+    assert "src/App.vue" in got
+    assert "config/nginx.conf" in got  # 带路径必收（白名单外扩展名也收）
+
+
+def test_seed_takes_allowlisted_bare_names_only():
+    from app.agent.graphs.main_graph import _seed_files_from_task_text
+    assert _seed_files_from_task_text("写一个 main.py 入口") == ["main.py"]
+    # 白名单外的裸名（散文里的点号词）不收
+    assert _seed_files_from_task_text("注意 this.is.prose 这种写法") == []
+
+
+def test_promised_note_injected_into_prompt_source():
+    """承诺清单注入点存在（源码契约：【本任务已承诺产出文件】）。"""
+    src = (Path(__file__).parent.parent.parent / "app" / "agent" / "graphs" / "main_graph.py").read_text(encoding="utf-8")
+    assert "【本任务已承诺产出文件】" in src
+    assert "_seed_files_from_task_text" in src

@@ -61,6 +61,7 @@
 | TC-S4-07 | 提示词规则不丢：批量移动/先list再访问/失败重试/收尾核对（规则10-12） | test_thought_rules::test_thought_rules_present | ✅ |
 | TC-S4-08 | 路径带任务目录名前缀（task/… 或 tasks/task/…）→ 剥前缀在任务目录内解析，不嵌套出 task/task/…、不落 tasks 根 | test_file_operations::test_path_with_task_dir_prefix_resolves_inside_task | ✅ |
 | TC-S4-09 | 缺件观察句首=本步状态+缺件问题（"本步操作已成功，但…尚未创建"，2026-11-14 第三次迭代），不写"待办未完成"状态断言，仍带任务目录查找根 | test_promised_files::test_miss_message_puts_task_dir_first | ✅ |
+| TC-S4-10 | ✅ 单测：任务文本承诺种子收紧 + 承诺清单注入（生产 2026-11-25 session_1795066602864 假缺失拦截）。`_seed_files_from_task_text` 纯函数：带 `/` 路径必收、裸 word.ext 须扩展名白名单（py/js/ts/vue/md/json 等 19 个），散文点号（e.g./域名 example.com/版本号）不入承诺集；每轮回显【本任务已承诺产出文件】到思考/计划/观察三端 prompt（已在现有清单的无需再提、不新增就不要点名）。_check_promised_files 存在性逻辑不动（TC-S4-01..06 契约） | tests/test_agent/test_promised_files.py 新增 4 例（散文/版本号排除、路径与白名单裸名收录、白名单外裸名排除、注入点源码契约） | ✅ 2026-11-25 本地 10 passed |
 | TC-S7-06 | 写后读回硬跳过：上一动作 write+read 文件⊆刚写列表→不执行并给跳过反馈；读别的文件、edit 后依赖读不受影响（3例） | test_readback_guard | ✅ |
 | TC-S7-07 | 重复读硬跳过+退轮：同 turn 同文件第2次 read→跳过并强指令动手（4例，含 turn 重置后首读不误伤、循环层退轮源码断言）；现场=第三轮 5 轮全 read 烧光判失败 | test_duplicate_read_guard | ✅ |
 
