@@ -8,9 +8,11 @@
   - 最小化环境变量，stdin=DEVNULL
   - 超时强杀，stdout/stderr 截断
 受限模式不是强安全边界（代码仍可访问绝对路径），与 AutoGen 后端同一风险面。
-文件模式用 -E -s 而非 -I：-I 会把脚本目录排除出 sys.path，
+文件模式用 -E -s + -c/runpy 包装而非 -I：-I 会把脚本目录排除出 sys.path，
 同目录模块（import calculator）会 ModuleNotFoundError；-E -s 仍屏蔽
-环境变量与用户 site-packages。
+环境变量与用户 site-packages；-c 在 cwd=任务根下使 sys.path[0]=''，
+任务根包（import app）可导入（2026-11-25 生产 ModuleNotFoundError 修复，
+详见 _build_file_argv 注释）。
 """
 
 import asyncio
@@ -53,6 +55,31 @@ async def _resolve_workdir_async(task_path: str, session_id: str) -> Path:
     wd = base / "sandbox"
     wd.mkdir(parents=True, exist_ok=True)
     return wd
+
+
+def _build_file_argv(script: Path) -> list[str]:
+    """file 模式 argv：-c + runpy 包装，任务根与脚本目录都进 sys.path。
+
+    生产 session_1795066602864：`python -E -s tests/test_x.py` 的
+    sys.path[0] 是脚本目录（tests/），任务根不在路径上，`-E` 又屏蔽
+    PYTHONPATH → `import app` 必报 ModuleNotFoundError。
+
+    方案（保留 -E -s 隔离语义）：
+      - cwd=workdir 下 `-c` 的 sys.path[0]=''（= 任务根），修 import app；
+      - 再插脚本父目录，保持原 `-E -s` 依赖的同目录 import（见模块 docstring）；
+      - runpy.run_path(run_name='__main__') 让 if __name__ == "__main__" 生效。
+    否决的替代方案（勿再引入）：
+      - 去 -E 设 PYTHONPATH=workdir：用户 site/环境注入面变大，隔离变弱；
+      - 恒 python -m pytest：非 pytest 脚本会崩，且 pytest 未必安装；
+      - 任务目录塞 .pth/sitecustomize：污染任务树、影响交付产物。
+    已知边缘：sys.argv[0] 由脚本路径变为 -c（runpy 会设 __file__ 正确）。
+    """
+    wrap = (
+        "import runpy,sys;"
+        f"sys.path.insert(0,{str(script.parent)!r});"
+        f"runpy.run_path({str(script)!r},run_name='__main__')"
+    )
+    return [sys.executable, "-E", "-s", "-c", wrap]
 
 
 class SandboxSkill(BaseSkill):
@@ -106,8 +133,7 @@ class SandboxSkill(BaseSkill):
                 return SkillResult(success=False, error=f"禁止运行任务目录外的脚本: {file}")
             if not script.exists():
                 return SkillResult(success=False, error=f"文件不存在: {file}")
-            # -E -s：屏蔽 PYTHON* 环境变量与用户 site，但保留脚本目录入 sys.path
-            argv = [sys.executable, "-E", "-s", str(script)]
+            argv = _build_file_argv(script)
             friendly = f"运行 {Path(file).name}"
         else:
             argv = [sys.executable, "-I", "-c", code]

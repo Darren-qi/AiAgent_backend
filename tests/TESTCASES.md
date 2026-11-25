@@ -175,6 +175,7 @@
 | TC-S14-09 | 阶段六·Trace 最小闭环：run 日志（无 session 禁用、路径 `{session}_{ts}.jsonl`、request_id 贯穿、params 只存摘要不存全文）；guard.finish 返回 duration 事件；loader 出口 duration 挂 SkillResult.metadata + JSONL `tool_call`/`guard_deny` 事件 | test_trace（7 例） | ✅ |
 | TC-S14-10 | 阶段七·热插拔：register_skill_executor 运行时注册→立即可调用；disable_skill 下架→guard 白名单拒 UNKNOWN_SKILL、prompt/查询 API 同步剔除、enable 恢复；skill.py mtime 变化→下次加载 importlib.reload（未变不重复 reload）；未知名下架/恢复返回 False | test_hotplug（4 例） | ✅ |
 | TC-S14-11 | 阶段七·依赖收口：pyproject 移除零接入的 opentelemetry×3 + langfuse 声明（代码 grep 零引用），overview.md 可观测行同步 | pyproject diff + grep 归零 | ✅ |
+| TC-S14-12 | ✅ 单测：sandbox file 模式任务根进 sys.path（生产 2026-11-25 session_1795066602864：`python -E -s tests/test_models.py` 的 sys.path[0]=tests/、-E 屏蔽 PYTHONPATH → `ModuleNotFoundError: No module named 'app'`）。`_build_file_argv` 改 -c+runpy 包装：cwd=任务根使 sys.path[0]=''、插脚本父目录保同目录 import、run_name='__main__'；-E -s 隔离语义与 code 模式 -I 不动 | tests/test_agent/test_sandbox_execution.py 6 例（argv 隔离标志、脚本目录注入、任务根+同目录 import 真跑、__main__ 分支、PYTHONPATH 不泄漏、code 模式 -I） | ✅ 2026-11-25 本地 6 passed |
 
 ## S15 真实 LLM 任务端到端（走完整 ReAct）
 
