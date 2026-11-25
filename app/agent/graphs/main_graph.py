@@ -113,6 +113,42 @@ def _seed_files_from_task_text(text: str) -> list[str]:
     return out
 
 
+def _extract_fail_count(text: str) -> int | None:
+    """从测试输出提取失败用例数（纯函数，供测试）。
+
+    识别 pytest（``3 failed, 8 passed`` / ``8 passed``）与 unittest
+    （``FAILED (failures=3, errors=1)``）摘要；无测试语义返回 None。
+    errors 并入失败数（收集错误同样挡着"全部通过"）。
+    （2026-11-25 生产 P2：验证类待办"跑测试→修失败"不落盘新文件、
+    缺失清单也不缩，两条实质进展都够不着，5 轮烧尽判失败——
+    失败数 7→3 的收敛与"缺失文件缩短"同等价值，应追加轮次预算。）
+    """
+    if not text:
+        return None
+    m = re.search(r"(\d+)\s+failed", text)
+    if m:
+        n = int(m.group(1))
+        m_err = re.search(r"(\d+)\s+errors?(?![a-z])", text)
+        if m_err:
+            n += int(m_err.group(1))
+        return n
+    m = re.search(r"failures=(\d+)", text)
+    if m:
+        n = int(m.group(1))
+        m_err = re.search(r"errors=(\d+)", text)
+        if m_err:
+            n += int(m_err.group(1))
+        return n
+    # pytest 全绿摘要：只有 passed 且全文无任何失败/错误语义才算 0 失败。
+    # 守卫从紧（保守给 None 不给 0）：ModuleNotFoundError 等混合输出绝不
+    # 误判成"零失败"——错给 0 会把"失败数下降"的续命发给倒退的轮次。
+    if re.search(r"\b\d+\s+passed\b", text) and not re.search(
+        r"(?i)failed|failures=|errors?|traceback", text
+    ):
+        return 0
+    return None
+
+
 def _norm_rel(p: str) -> str:
     """把模型给的 path 规范化为任务目录内的相对路径。
 
@@ -1362,6 +1398,7 @@ class AgentGraph:
         _round_budget = max_loop_iterations
         _prev_missing: set = set()
         _written_files: set = set()
+        _prev_fail_count: int | None = None  # 上轮测试失败数（下降=实质进展，P2）
         _prev_action = None   # 上一轮选中的技能（出错重试时按需注入其全量 schema）
         _fail_refunds = 0     # 工具执行失败的退轮次数（最多3次，防死循环）
         _skip_refunds = 0     # 跳过（重复读/写后读回）的退轮次数（最多3次）
@@ -1798,6 +1835,23 @@ class AgentGraph:
                         logger.info(
                             "[AgentGraph] 待办 %s 实质进展 %s，轮次预算增至 %s",
                             todo_id, _new_np[:4], _round_budget)
+            # 测试失败数下降 = 实质进展（P2 2026-11-25 生产：验证类待办
+            # "跑测试→修失败"不落盘新文件、缺失清单也不缩，两条既有进展
+            # 都够不着，5 轮烧尽判失败——失败数 7→3 的收敛同样该续命）。
+            # 源头取 sandbox stdout/stderr（pytest/unittest 摘要都在里面）。
+            _test_out = ""
+            _ed = execution_result.get("data")
+            if isinstance(_ed, dict):
+                _test_out = f"{_ed.get('stdout') or ''}\n{_ed.get('stderr') or ''}"
+            _fails_now = _extract_fail_count(_test_out)
+            if _fails_now is not None:
+                if _prev_fail_count is not None and _fails_now < _prev_fail_count:
+                    if _round_budget < 16:
+                        _round_budget = min(_round_budget + 2, 16)
+                        logger.info(
+                            "[AgentGraph] 待办 %s 测试失败数下降(%s->%s)，轮次预算增至 %s",
+                            todo_id, _prev_fail_count, _fails_now, _round_budget)
+                _prev_fail_count = _fails_now
             # 工具执行失败不产进展却烧预算：退1轮给"修正参数重试"
             # （2026-11-13 用户测试：edit 缺 old_text 失败后模型绕只读动作，
             # 5 轮预算烧尽、待办判失败；最多退 3 轮防死循环）
