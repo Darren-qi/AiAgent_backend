@@ -339,6 +339,32 @@ AVAILABLE_SKILLS = {
 }
 
 
+def _looks_like_path(val: str) -> bool:
+    """别名值是否像文件路径（sandbox 参数重写用）。
+
+    判据保守：无换行、无 shell 元字符（&& | ; > 等——命令行不是路径），
+    且带目录分隔符或以 .py 结尾（含裸 basename）——满足才映射到 file；
+    否则交给 _looks_like_code 或保持缺失。
+    """
+    if "\n" in val or "\r" in val:
+        return False
+    if any(ch in val for ch in ("&&", "||", ";", "|", ">", "<", "`", "$(")):
+        return False
+    if " " in val:  # 多 token 是命令（如 "pytest tests/x.py"），不是纯路径
+        return False
+    if "/" in val or "\\" in val:
+        return True
+    return val.lower().endswith(".py")
+
+
+def _looks_like_code(val: str) -> bool:
+    """别名值是否像 Python 代码片段（sandbox 参数重写用）。"""
+    if "\n" in val:
+        return True
+    markers = ("print(", "import ", "def ", "assert ", "return ", "=")
+    return any(m in val for m in markers) and not _looks_like_path(val)
+
+
 class Planner(LLMChatMixin):
     """任务规划器 - LLM 动态规划"""
 
@@ -993,6 +1019,28 @@ old_text 所在块级一致——类体/函数体内的语句不得顶格（顶�
             # （降级路径与模型惯用 message 键），有 message 时桥接过去
             if "input" not in params and params.get("message"):
                 params["input"] = params["message"]
+
+        elif action == "sandbox":
+            # 生产 session_1795066602864：模型惯用 command/exec/workdir 等 shell 风格键，
+            # 触发"计划参数无效"拦截白烧轮次。code/file 均缺时按值形态别名重写；
+            # workdir 系键 skill 不消费，直接丢弃（只留 unknown-key 告警噪音）。
+            for bogus in ("workdir", "cwd", "working_directory", "directory", "dir"):
+                params.pop(bogus, None)
+            if not params.get("code") and not params.get("file"):
+                for alias in ("command", "exec", "script", "cmd", "python", "source"):
+                    val = params.get(alias)
+                    if not isinstance(val, str) or not val.strip():
+                        continue
+                    val = val.strip()
+                    if _looks_like_path(val):
+                        params["file"] = val
+                        params.pop(alias, None)  # 已桥接，删别名防 unknown-key 噪音
+                    elif _looks_like_code(val):
+                        params["code"] = val
+                        params.pop(alias, None)
+                    # 猜不出形态：保留原别名键——契约在规划期就拦
+                    # （"缺少目标参数"），比放行到 skill 层省一次执行往返
+                    break  # 只消费第一个非空别名，避免多键猜谜
 
         return params
 
