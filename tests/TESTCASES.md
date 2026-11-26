@@ -214,6 +214,7 @@
 | TC-S17-02 | 一次出错回复只渲染 1 张 AI 助手框：终态 error 事件与断流合成 error 两条路径均 `.process-card===1`、卡头「出错」徽标、错误文本在框内步骤、无独立 `.error-bubble`；实现=emitRunError 单卡漏斗（runErrorEmitted 防双发）+ agent.js 终态 error/超时只走 onError 单路径 + live 卡身份失效回扫 findLiveCard | AiAgent_front/pw_error_single_card.mjs（mock SSE，本地 9/9 PASS + 截图 shot_error_single_card.png） | ✅ 2026-11-25 |
 | TC-S17-03 | 任务结束后执行过程默认折叠为一行「执行过程 · N 步」：结束后自动收起（isRunning true→false 触发）、折叠态仅剩结果步骤（完成终稿/出错信息）+ 执行计划收起、点行展开/收起全过程、历史消息加载即折叠、执行中不显示折叠行（过程实时可见） | AiAgent_front/pw_collapse_after_run.mjs（mock SSE+历史回放，本地 12/12 PASS + 截图 shot_collapse_after_run.png；生产 6/6 中①段） | ✅ 2026-11-25 |
 | TC-S17-04 | 文件树深层级横向滚动：全部展开后 wrapper `scrollWidth > clientWidth` 出横向滚动条（6px 同纵向规格），滚到深层文件名大部分进入可视区且文本完整不截断；浅树（未超宽）不出横向滚动条（width: max-content + min-width: 100% 按需出现） | AiAgent_front/pw_tree_hscroll.mjs（mock get-session 深树，本地 5/5 PASS + 截图 shot_tree_hscroll.png；生产 6/6 中②段） | ✅ 2026-11-25 |
+| TC-S17-05 | 单卡化：一轮对话只有 1 张 AI 助手卡片存结论，过程（思考/计划/工具/观察）去卡片壳直接显示在结论卡上方。来源：实时本是单卡，回放时后端 _load_db_messages 把过程与正文拆两条消息 → 两张卡。实现=ProcessCard 内部拆区：process-plain（无边框，执行中轻量标识行、结束后折叠一行）+ process-card（唯一结论卡，complete 终稿/error 步骤，徽标兼容历史正文卡）；step-toggle 保留原始 index | AiAgent_front/pw_single_card_layout.mjs（实时+回放双场景，本地 12/12 PASS + 截图 shot_single_card_live/history.png；生产 8/8 PASS） | ✅ 2026-11-26 |
 
 ---
 
