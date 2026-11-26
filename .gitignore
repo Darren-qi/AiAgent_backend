@@ -75,3 +75,7 @@ alembic/versions/*.pyc
 # Celery
 celerybeat-schedule
 celerybeat.pid
+
+# Eval reports & judge cache (run_eval.py artifacts)
+evals/reports/
+evals/cache/

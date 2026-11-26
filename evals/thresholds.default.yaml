@@ -1,0 +1,35 @@
+# 默认硬阈值（LLM-as-judge 评测，LangGraph 后端）
+# 合并优先级：case 内 thresholds > thresholds.local.yaml（本文件旁，可选） > 本文件
+# 评估原则：数据缺失项跳过不判（整案标 incomplete_data），任一 hard 违规 → fail
+
+hard:
+  # Token / 成本（JSONL llm_call 聚合，整 session/turn）
+  max_prompt_tokens: 60000
+  max_completion_tokens: 15000
+  max_llm_calls: 40
+  max_cost: 0.5                 # provider cost 字段量级（deepseek-flash 单次调用 ~1e-4）
+
+  # 步骤
+  max_step_actions: 30          # next_moves 节点数
+  max_iterations: 15            # 与 AGENT_MAX_ROUNDS 默认 30 留裕度
+  max_wall_time_s: 600
+
+  # 工具调用
+  max_tool_failure_rate: 0.15
+  max_tool_denies: 3
+  max_guard_deny_rate: 0.2
+
+  # 循环 / 冗余（LoopDetector exact-loop 语义的离线复刻，阈值留裕度）
+  max_dup_action_ratio: 0.25
+  max_consecutive_same_action: 2   # 连续 ≥3 才违规
+  max_result_repeat: 2
+
+  # 状态
+  require_completed: true
+  max_journal_anomalies: 0
+  max_llm_latency_p95_ms: 30000
+
+soft:                             # 只进报告不进门禁
+  warn_llm_calls: 25
+  warn_tool_duration_p95_ms: 5000
+  warn_prompt_tokens: 40000

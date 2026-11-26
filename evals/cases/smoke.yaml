@@ -1,0 +1,45 @@
+# 评测任务集：smoke（首批种子，replay 模式，数据来自本机真实执行）
+# 追加规则（对齐黄金集铁律）：改图/提示词导致行为变化 → 先补 case 再改
+#
+# session 数据源说明：
+# - test_session_billing_accum：DB 节点 + logs/runs JSONL 双全（完整指标）
+# - session_1794061720035：仅 DB（JSONL 已清理 → incomplete_data 路径样本）
+# - test_flask_session：JSONL 多 turn + 大量节点，turn=last 只评最后一轮
+version: 1
+defaults:
+  mode: replay
+  turn: all
+  rubric:
+    min_avg: 3.0
+
+cases:
+  - id: EV-REPLAY-001
+    name: billing 累计任务回放最后一轮（DB+JSONL 双全）
+    session_id: test_session_billing_accum
+    turn: last
+    expect:
+      require_completed: true
+
+  - id: EV-REPLAY-002
+    name: 历史任务回放（仅 DB，测 incomplete_data 路径）
+    session_id: session_1794061720035
+    expect:
+      require_completed: true
+
+  - id: EV-REPLAY-003
+    name: flask 任务回放最后一轮（turn=last）
+    session_id: test_flask_session
+    turn: last
+    expect:
+      require_completed: true
+
+  # run 模式样本：真实执行一个轻量任务再评测（需 :8000 + 登录凭据，
+  # 平时回放请用 --mode replay 或只跑上面三条；此 case 默认被
+  # --mode replay 覆盖为回放其历史产物 session）
+  - id: EV-RUN-001
+    name: run 模式冒烟-创建 hello_eval
+    mode: run
+    task: "在工作目录创建 hello_eval.txt，内容为 eval ok，然后总结"
+    timeout_s: 300
+    expect:
+      require_completed: true

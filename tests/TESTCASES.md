@@ -3,6 +3,7 @@
 > 给谁看：任何人——看"场景+做什么+预期"就能懂系统被测了什么。
 > 给谁用：开发者按场景**手动追加**用例（表格加一行 + 对应自动化函数）。
 > 关系：本清单是目录；自动化本体在 `tests/*.py`，门禁 `run_golden.py`，手动冒烟在 `scripts/smoke/`。
+> 任务级质量门禁：`evals/`（LLM-as-judge 评测，硬阈值+rubric，见 `evals/README.md`），case 用 `source:` 回链本清单编号。
 
 状态标记：✅ 自动化（每次门禁自动跑）｜🟡 手动冒烟（scripts/smoke，改动涉及图/提示词/技能时跑）｜⏸ 已隔离（原因见 tests/test_api/conftest.py）｜✍️ 待补自动化（只有人工步骤，欢迎认领）
 
