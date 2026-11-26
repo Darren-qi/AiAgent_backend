@@ -135,6 +135,33 @@ class TestIntegratorNode:
         assert "2/3" in s  # A、B 此前轮次已完成
         assert "✅ A" in s and "✅ B" in s and "❌ C" in s
 
+    def test_format_todos_results_long_summary_not_chopped(self):
+        """结果摘要超 100 字不得被拦腰截断（生产 2026-11-26 session_1795066602864：
+        CI 轮观察 reason 约 200 字，[:100] 恰好切在 pytest 命令开头，总结 LLM 据实
+        写出"结果描述中 pytest 执行步骤内容被截断"的假未完成）。"""
+        from app.agent.graphs.nodes.integrator import Integrator
+
+        tail = "执行 pytest 的完整命令与参数，收尾标记SENTINEL"
+        summary = "完成状态: 已完成\n原因: 已成功写入 .github/workflows/ci.yml（933 字节），" \
+                  "内容包含 push/PR 全分支触发、Python 3.12 环境、pip 缓存、依赖安装、" \
+                  f".env 准备及 python run_tests.py -v {tail}"
+        assert len(summary) > 100
+        todos = [{"id": 1, "title": "纳入 CI", "status": "completed"}]
+        results = [{"todo_id": 1, "todo_title": "纳入 CI", "success": True,
+                    "result": {"summary": summary}}]
+        out = Integrator()._format_todos_results(todos, results)
+        # 旧 [:100] 下 SENTINEL 必丢；现 600 字内全文进提示词
+        assert "SENTINEL" in out
+        assert "执行 pytest 的完整命令" in out
+
+    def test_completion_summary_prompt_blocks_fake_incomplete(self):
+        """「未完成/受限」硬规则在位：节选截断/缺验证数据不算未完成，全 ✅ 省略。"""
+        from app.agent.graphs.nodes.integrator import COMPLETION_SUMMARY_PROMPT
+
+        assert "节选" in COMPLETION_SUMMARY_PROMPT
+        assert "所有待办均为 ✅ 时省略本节" in COMPLETION_SUMMARY_PROMPT
+        assert "不要把节选被截断" in COMPLETION_SUMMARY_PROMPT
+
 
 class TestDynamicSubgraph:
     """Test DynamicSubgraph"""

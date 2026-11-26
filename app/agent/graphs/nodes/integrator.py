@@ -36,7 +36,10 @@ COMPLETION_SUMMARY_PROMPT = """你是任务执行总结专家。请为以下任�
 - 如有数据，说明关键指标
 
 ### 未完成/受限（如有）
-- 有未完成的待办、降级处理或受限之处，如实说明
+- 只依据「状态」非 ✅ 的待办，或执行中明确的降级/取消/失败来写
+- 「结果」字段是执行摘要的节选：不要把节选被截断、缺少额外验证数据
+  （如未实际运行 CI、未做性能测试）当作未完成
+- 所有待办均为 ✅ 时省略本节
 - 没有则省略本节，不要编造
 
 ### 优化建议（如有）
@@ -254,7 +257,10 @@ class Integrator(LLMChatMixin):
             parts.append(f"待办 {i}: {title}")
             parts.append(f"  状态: {status}")
             if summary:
-                parts.append(f"  结果: {summary[:100]}")
+                # 600 足够容纳观察 reason 全文（约 200-300 字）；旧值 100 会把
+                # 结果切在句子中间，总结 LLM 据实写出"结果描述被截断"的假未完成
+                # （2026-11-26 生产 session_1795066602864 CI 轮）
+                parts.append(f"  结果: {summary[:600]}")
 
         return "\n".join(parts)
 
