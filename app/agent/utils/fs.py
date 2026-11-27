@@ -16,6 +16,8 @@ graphs 会成环；依赖方向是 graphs → skills）。
 _HIDDEN_DIRS = frozenset({
     ".git", ".svn", ".hg", ".venv", "venv", "__pycache__", "node_modules",
     ".idea", ".vscode", ".mypy_cache", ".pytest_cache",
+    # pip 缓存曾因沙箱 HOME=任务目录落进来（2026-11-25 生产），存量也要隐藏
+    ".cache",
 })
 _HIDDEN_FILES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
 

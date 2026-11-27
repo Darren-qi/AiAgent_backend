@@ -30,7 +30,8 @@ class TestIsHiddenEntry:
         from app.agent.utils.fs import is_hidden_entry
         for name in (".git", ".svn", ".hg", ".venv", "venv", "__pycache__",
                      "node_modules", ".idea", ".vscode", ".mypy_cache",
-                     ".pytest_cache", ".DS_Store", "Thumbs.db", "desktop.ini"):
+                     ".pytest_cache", ".DS_Store", "Thumbs.db", "desktop.ini",
+                     ".cache"):
             assert is_hidden_entry(name), f"{name} 应隐藏"
 
     def test_normal_files_visible(self):

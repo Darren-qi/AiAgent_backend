@@ -4,7 +4,8 @@
 生产均无 Docker，故只实现 restricted）：
   - 无 shell：subprocess.run(argv=[...])，shell=False
   - python -I 隔离模式（不加载用户 site/PYTHONPATH/环境变量）
-  - cwd 锁定在任务目录，HOME 也指向该目录
+  - cwd 锁定在任务目录，HOME 也指向该目录（缓存经 PIP/XDG 外置到系统
+    临时目录，不污染任务目录——见 _build_env）
   - 最小化环境变量，stdin=DEVNULL
   - 超时强杀，stdout/stderr 截断
 受限模式不是强安全边界（代码仍可访问绝对路径），与 AutoGen 后端同一风险面。
@@ -19,6 +20,7 @@ import asyncio
 import logging
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from app.agent.skills.core.base_skill import BaseSkill, SkillResult
@@ -29,6 +31,30 @@ DEFAULT_TIMEOUT = 30
 MAX_TIMEOUT = 60
 STDOUT_LIMIT = 8000
 STDERR_LIMIT = 4000
+
+
+def _build_env(workdir: Path) -> dict[str, str]:
+    """沙箱最小化环境 + 缓存外置。
+
+    HOME 锁任务目录是隔离设计，但 pip 默认缓存 `$HOME/.cache/pip` 会跟着
+    落进任务目录（2026-11-25 生产 .cache/pip/http-v2 污染），pytest 同理
+    生成 .pytest_cache。PIP_CACHE_DIR/XDG_CACHE_HOME 指到系统临时目录
+    共享缓存（装包仍能命中缓存加速）；pytest 不读 XDG，用 PYTEST_ADDOPTS
+    注入 `-p no:cacheprovider`（系统无代码依赖 .pytest_cache/lastfailed）。
+    """
+    try:
+        cache_root = Path(tempfile.gettempdir()) / "aiagent_sandbox_cache"
+        cache_root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        cache_root = Path(workdir)  # 建不了就退回旧行为，不阻塞执行
+    return {
+        "PATH": "/usr/bin:/bin:/usr/sbin:/usr/local/bin",
+        "HOME": str(workdir),
+        "PYTHONIOENCODING": "utf-8",
+        "PIP_CACHE_DIR": str(cache_root / "pip"),
+        "XDG_CACHE_HOME": str(cache_root),
+        "PYTEST_ADDOPTS": "-p no:cacheprovider",
+    }
 
 
 async def _resolve_workdir_async(task_path: str, session_id: str) -> Path:
@@ -139,11 +165,7 @@ class SandboxSkill(BaseSkill):
             argv = [sys.executable, "-I", "-c", code]
             friendly = "运行 Python 代码"
 
-        env = {
-            "PATH": "/usr/bin:/bin:/usr/sbin:/usr/local/bin",
-            "HOME": str(workdir),
-            "PYTHONIOENCODING": "utf-8",
-        }
+        env = _build_env(workdir)
 
         def _spawn() -> subprocess.CompletedProcess:
             return subprocess.run(

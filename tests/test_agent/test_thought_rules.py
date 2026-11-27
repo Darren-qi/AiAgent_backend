@@ -42,3 +42,22 @@ def test_thought_prompt_format_safe():
     out = THOUGHT_PROMPT.format(task="t", todo_id=1, title="x", context="c")
     # 源码写 {{path,dest}}，format 后模型看到单括号 {path,dest}
     assert "files=[{path,dest}]" in out, "转义后模型应看到单括号示例"
+
+
+def test_no_repo_infra_by_default():
+    """2026-11-27 用户反馈：任务目录是临时代码沙箱，不生成 .github/.cache。
+
+    .cache 已由沙箱缓存外置根治；.github 是模型行为 → 提示层引导
+    （待办分解 + 执行思考双处），用户点名要 CI 配置时仍可写。
+    """
+    from app.agent.graphs.nodes.planner import QUICK_TODOS_PROMPT
+
+    # THOUGHT 规则14：执行期不主动新建仓库/CI/缓存基建
+    assert "不主动新建仓库/CI 基建" in THOUGHT_PROMPT
+    assert ".github/" in THOUGHT_PROMPT
+    assert "仅当用户点名要求" in THOUGHT_PROMPT
+    # QUICK_TODOS 规则7：分解待办时同样不把这类文件当产出
+    assert "不把仓库/CI 基建" in QUICK_TODOS_PROMPT
+    assert "临时代码沙箱" in QUICK_TODOS_PROMPT
+    # prompt 可 format（裸花括号会 KeyError）
+    QUICK_TODOS_PROMPT.format(task="t")

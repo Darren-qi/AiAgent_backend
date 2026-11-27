@@ -119,3 +119,18 @@ def test_code_mode_still_uses_isolated_flag():
         stdin=subprocess.DEVNULL, env=_ENV,
     )
     assert proc.returncode == 0 and proc.stdout.strip() == "1"
+
+
+# ---------- 缓存外置（2026-11-27 用户反馈：任务目录不生成 .cache/.pytest_cache） ----------
+
+def test_build_env_externalizes_caches(tmp_path: Path):
+    """HOME 仍锁任务目录（隔离），但 pip/pytest 缓存不落进来。"""
+    from app.agent.skills.sandbox.skill import _build_env
+
+    env = _build_env(tmp_path)
+    assert env["HOME"] == str(tmp_path)  # 隔离语义不变
+    assert not env["PIP_CACHE_DIR"].startswith(str(tmp_path))
+    assert not env["XDG_CACHE_HOME"].startswith(str(tmp_path))
+    assert "no:cacheprovider" in env["PYTEST_ADDOPTS"]  # pytest 不读 XDG
+    # 共享缓存根已就绪（pip 装包仍能命中缓存）
+    assert Path(env["XDG_CACHE_HOME"]).is_dir()
