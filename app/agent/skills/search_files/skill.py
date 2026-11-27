@@ -155,23 +155,35 @@ class SearchFilesSkill(BaseSkill):
             return SkillResult(success=False,
                                error=f"安全检查失败：禁止搜索路径 {start_path}（须在任务目录内）")
         if not base.exists():
-            return SkillResult(success=False, error=f"目录不存在: {start_path}")
-        if not base.is_dir():
-            return SkillResult(success=False, error=f"路径是文件不是目录: {start_path}")
+            return SkillResult(success=False, error=f"路径不存在: {start_path}")
+        # path 指向文件 → 单文件搜索（生产 2026-11-26 session_1795066602864：
+        # duplicate_read 跳过文案引导模型"用 search_files 核对"，模型对文件
+        # 路径调进来却被拒"路径是文件不是目录"，白烧一轮；ripgrep 本就收文件路径）
+        if not base.is_dir() and not base.is_file():
+            return SkillResult(success=False, error=f"路径不可读: {start_path}")
 
         try:
-            if target == "files":
+            if base.is_file():
+                rel = self._rel_of(base, project_root)
+                if target == "content":
+                    res = self._search_single_file(
+                        base, rel, pattern, output_mode, offset, limit)
+                else:
+                    res = self._search_single_file_name(base, rel, pattern, offset, limit)
+            elif target == "files":
                 res = self._search_files(base, pattern, offset, limit)
             else:
                 res = self._search_content(base, pattern, file_glob, output_mode, offset, limit)
             if _no_pattern and res.success:
                 _n = res.data.get("note") or ""
-                res.data["note"] = (_n + "；" if _n else "") + "未提供 pattern，已列出该目录下的文件"
+                res.data["note"] = (_n + "；" if _n else "") + \
+                    ("未提供 pattern，已匹配该文件" if base.is_file()
+                     else "未提供 pattern，已列出该目录下的文件")
             return res
         except re.error as e:
             # pattern 不是正则但像文件名 glob（生产实测模型传 *.py / * 当 pattern）
             # → 降级按文件名搜，返回结果+说明，别硬报错浪费一轮
-            if any(ch in pattern for ch in "*?["):
+            if base.is_dir() and any(ch in pattern for ch in "*?["):
                 try:
                     fallback = self._search_files(base, pattern, offset, limit)
                     if fallback.success:
@@ -188,6 +200,68 @@ class SearchFilesSkill(BaseSkill):
         except Exception as e:
             logger.error("[SearchFiles] 搜索失败: %s", e)
             return SkillResult(success=False, error=str(e))
+
+    # ---------- path 指向文件：单文件搜索 ----------
+
+    @staticmethod
+    def _rel_of(fp: Path, project_root: str | None) -> str:
+        """单文件的展示相对路径（优先相对任务根，失败退回文件名）。"""
+        try:
+            root = (_get_tasks_dir() / project_root).resolve() if project_root \
+                else _get_tasks_dir().resolve()
+            return str(fp.relative_to(root))
+        except Exception:
+            return fp.name
+
+    def _search_single_file(self, fp: Path, rel: str, pattern: str,
+                            output_mode: str, offset: int, limit: int) -> SkillResult:
+        """单文件内容 grep（path 是文件时的 content 目标）。"""
+        rx = re.compile(pattern)  # re.error 由 execute 统一兜底
+        try:
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError as e:
+            return SkillResult(success=False, error=f"读取文件失败: {e}")
+        detail: list[str] = []
+        total = 0
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if not rx.search(line):
+                continue
+            total += 1
+            if output_mode == "content" and total > offset and len(detail) < limit:
+                detail.append(f"{rel}:{lineno}: {line.strip()[:MAX_LINE_LEN]}")
+        if output_mode == "count":
+            matches = [f"{rel}: {total}"] if total else []
+        elif output_mode == "files_only":
+            matches = [rel] if total else []
+        else:
+            matches = detail
+        note = ""
+        if not total:
+            note = "0 命中：换关键词（同义词/更宽的正则）或确认文件路径"
+        elif output_mode == "content" and total > offset + len(matches):
+            note = f"还有更多匹配，用 offset={offset + len(matches)} 翻页"
+        return SkillResult(
+            success=True,
+            data={"matches": matches, "total_matches": total,
+                  "files_hit": 1 if total else 0,
+                  "has_more": bool(note and total > offset + len(matches)),
+                  "note": note},
+            metadata={"operation": "search_files", "target": "content",
+                      "output_mode": output_mode},
+        )
+
+    def _search_single_file_name(self, fp: Path, rel: str, pattern: str,
+                                 offset: int, limit: int) -> SkillResult:
+        """path 是文件时的文件名匹配（target=files；无 pattern 时 pattern 已是 *）。"""
+        hit = fnmatch.fnmatch(fp.name, pattern) or fnmatch.fnmatch(rel, pattern)
+        total = 1 if hit else 0
+        matches = [rel] if (hit and offset < limit) else []
+        return SkillResult(
+            success=True,
+            data={"matches": matches, "total_matches": total, "files_hit": total,
+                  "has_more": False, "note": "" if hit else "0 命中：文件名不匹配 pattern"},
+            metadata={"operation": "search_files", "target": "files"},
+        )
 
     # ---------- target=files：按文件名 glob ----------
 

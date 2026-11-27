@@ -41,6 +41,24 @@ class TestReadFilesSnapshot:
         monkeypatch.setattr(fo, "get_tasks_dir", lambda: tmp_path)
         assert _read_files_snapshot(["ghost.py"], "t_none") == ""
 
+    def test_snapshot_keeps_dotfile_paths(self, tmp_path: Path, monkeypatch):
+        """dotfile 路径必须能回注（生产 2026-11-26 session_1795066602864：
+        旧 lstrip("./") 按字符集剥离，把 .github 的开头点剥掉 → 回注空串 →
+        误报"文件可能已移动/删除" → 模型被引导去 search_files 又撞
+        "路径是文件不是目录"，白烧两轮）。"""
+        import app.agent.skills.file_operations.skill as fo
+        monkeypatch.setattr(fo, "get_tasks_dir", lambda: tmp_path)
+        wf = tmp_path / "t_dot" / ".github" / "workflows"
+        wf.mkdir(parents=True)
+        (wf / "ci.yml").write_text("name: CI\nrun: pytest", encoding="utf-8")
+        (tmp_path / "t_dot" / ".env").write_text("SECRET=1", encoding="utf-8")
+
+        out = _read_files_snapshot([".github/workflows/ci.yml"], "t_dot")
+        assert "name: CI" in out and "=== .github/workflows/ci.yml ===" in out
+        # ./ 前缀写法同样不能吞点
+        out2 = _read_files_snapshot(["./.env"], "t_dot")
+        assert "SECRET=1" in out2
+
     def test_snapshot_truncates_at_cap(self, tmp_path: Path, monkeypatch):
         """超 cap 截断并提示 search_files 续查（对齐上下文注册 4000 上限）。"""
         import app.agent.skills.file_operations.skill as fo

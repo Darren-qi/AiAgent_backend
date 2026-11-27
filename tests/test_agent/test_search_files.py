@@ -218,6 +218,30 @@ class TestSearchFiles:
         assert r.data["total_matches"] == 0
         assert "0 命中" in r.data["note"]
 
+    @pytest.mark.asyncio
+    async def test_single_file_content_search(self):
+        """path 指向文件 → 单文件 grep（生产 2026-11-26 session_1795066602864：
+        duplicate_read 跳过文案引导模型用 search_files 核对文件，旧实现
+        硬拒"路径是文件不是目录"白烧一轮）。"""
+        r = await self._search(pattern=r"def delete_post", path="api.py")
+        assert r.success, r.error
+        assert r.data["total_matches"] == 1
+        assert any(m.startswith("api.py:") for m in r.data["matches"])
+
+    @pytest.mark.asyncio
+    async def test_single_file_zero_hit(self):
+        r = await self._search(pattern=r"zzz_not_exist_qqq", path="api.py")
+        assert r.success, r.error
+        assert r.data["total_matches"] == 0
+        assert "0 命中" in r.data["note"]
+
+    @pytest.mark.asyncio
+    async def test_single_file_target_files(self):
+        """文件名匹配目标下传文件路径也应命中自身，而非报错。"""
+        r = await self._search(pattern="api.*", path="api.py", target="files")
+        assert r.success, r.error
+        assert r.data["matches"] == ["api.py"]
+
 
 class TestSearchFilesRegistration:
     """新技能对 planner 可见（渐进式加载器自动扫描）"""

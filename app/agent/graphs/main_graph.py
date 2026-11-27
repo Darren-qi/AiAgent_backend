@@ -168,7 +168,12 @@ def _read_files_snapshot(paths, task_path: str | None, cap: int = 3500) -> str:
         parts: list[str] = []
         total = 0
         for rel in sorted({str(p).strip() for p in paths if str(p).strip()}):
-            clean = rel.lstrip("./")
+            # 只剥 "./" 前缀：lstrip("./") 是按字符集剥离，会把 .github/.env
+            # 开头的点也剥掉 → dotfile 回注全灭、误报"文件可能已移动/删除"
+            # （2026-11-26 生产 ci.yml 实锤）
+            clean = rel
+            while clean.startswith("./"):
+                clean = clean[2:]
             cand = root / clean
             if not cand.is_file():
                 # 允许模型带任务目录名前缀的写法（task/… 或 tasks/task/…）
