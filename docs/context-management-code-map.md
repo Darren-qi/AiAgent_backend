@@ -27,8 +27,7 @@
 | | `RecallResult` | 可解释召回结果（triggered_by / matched_triggers / loaded_ids / best_similarity / reasons） |
 | `store.py` | `ExternalStore`(Protocol) | 外部存储协议：`put/get/exists`，卸载内容的保存与按引用恢复 |
 | | `MemoryStore` | 进程内内存兜底实现（`mem://` ref） |
-| | `PgSaverStore` | 基于 `PostgresSaver` 的持久化实现（`pgsaver://<session_id>/<seq>` ref，value 存 JSON） |
-| | `get_store()/register_store()` | 存储注册表（配置 `external_store: memory|pgsaver` 选择） |
+| | `get_store()/register_store()` | 存储注册表（配置 `external_store` 当前仅 memory；未知值静默回落） |
 | `embedding.py` | `ZhipuEmbedder` | 智谱 embedding-3 同步客户端：批量 64、429/5xx 重试、2048 维校验；`embed_one` 失败返回 None（向量层优雅跳过） |
 | `manager.py` | `ContextManager` | **统一入口**：注册/加载/召回/四个钩子/压缩/折叠，embed_fn、summarizer、store 全可注入 |
 | | `BuildResult` | 一次 step 上下文构建结果（prompt / used_tokens / omitted / masked / recall / reasons） |
@@ -46,8 +45,8 @@
 
 | 位置 | 职责 |
 |---|---|
-| `Planner.think()`（L573） | 把 `thought_context` 塞进 `THOUGHT_PROMPT.format(context=...)` → `self._llm_chat(messages=[{role:user, content:prompt}])` —— **上下文最终进 LLM prompt 的位置** |
-| `plan_action()` 等 | 同理以 prompt 拼接方式进 LLM（技能清单 JIT 注入是另一条独立的按需加载线） |
+| `plan_action_with_feedback()`（阶段二合并，2026-12-09 起无独立 think 调用） | `thought_context` 塞进 `THOUGHT_PROMPT.format(context=...)`，与规划拼成同一 prompt → 同一次 `self._llm_chat(...)` —— **上下文最终进 LLM prompt 的位置** |
+| （旧 `plan_action()` 等死路径 2026-12-19 已删，活路径仅上行） | 技能清单 JIT 注入是另一条独立的按需加载线 |
 
 ### 4. 跨轮记忆：`app/agent/memory/`（与 context/ 互补）
 
@@ -102,8 +101,8 @@ execute() 入口（main_graph.py L669-719）
   │     重排组装           HEAD(系统/约束/请求)→MIDDLE(历史/知识)     │
   │                        →TAIL(当前任务)，超预算非保护项进 omitted  │
   │     → BuildResult.prompt 以「【本步上下文…】」追加进 thought_context │
-  │ (c) planner.think(task, todo, thought_context)                  │
-  │     → THOUGHT_PROMPT.format(context=thought_context) → LLM ★    │
+  │ (c) planner.plan_action_with_feedback(thought_context)           │
+  │     → THOUGHT_PROMPT.format + 规划段 → 同一次 LLM ★（阶段二合并）│
   │ (d) executor 执行工具 → execution_result                        │
   │ (e) 【hook2】on_observation(obs_id, content[:4000], tool, ...)   │
   │     >40K 字符先截断存档留 ref → 登记 ContextItem(LOADED)          │
@@ -159,7 +158,7 @@ execute() 入口（main_graph.py L669-719）
 | `context_compress_target_ratio` | 0.5 | 压回 50% |
 | `context_protect_recent_steps` | 2 | 最近 N step 保护窗口 |
 | `context_turn_compress_min_steps` | 10 | turn 内 step 超此值 → 轨迹折叠 |
-| `context_external_store` | memory | 外部存储：`memory` \| `pgsaver` |
+| `context_external_store` | memory | 外部存储（当前仅 memory；原 `PgSaverStore` 已删除） |
 | `context_recall_enabled` / `context_recall_mode` | True / trigger+vector | 召回开关与分层（off / trigger_only / trigger+vector） |
 | `context_similarity_threshold` | 0.5 | 向量召回余弦阈值 |
 | `obs_full_chars` | 40000 | 单条 Observation 进上下文的字符上限（超出截断存档留 ref） |
@@ -178,7 +177,7 @@ execute() 入口（main_graph.py L669-719）
 ContextManager(
     cfg=...,                                     # 策略
     embed_fn=ZhipuEmbedder().embed_one,          # 向量层；无 ZHIPU_API_KEY → None 跳过
-    store=PgSaverStore(...),                     # 外部存储（实现 put/get 协议后 register_store）
+    store=MemoryStore(),                         # 外部存储（实现 put/get 协议后 register_store）
     summarizer=fn,                               # turn 级 LLM 摘要（默认不用，成本控制）
 )
 ```
@@ -188,7 +187,7 @@ ContextManager(
 - `app/agent/context/` = **单 turn 内的 token 预算管理**（运行时、按 step 重组 prompt、卸载/召回）；
 - `app/agent/memory/` = **跨轮持久化**（对话消息/事实/事件/工作记忆，PG 表）；
 - 交汇点 ①：memory 的 `conversation_messages` → `_history_note` → thought_context（进 prompt）；
-- 交汇点 ②：`memory/pgsaver.py` 的 `PostgresSaver` 可作 `PgSaverStore` 后端，承接 context 卸载原文（`context_external_store=pgsaver`）。
+- 交汇点 ②：（已移除）原 `PgSaverStore` 拟以 `PostgresSaver` 承接 context 卸载原文，因 API 不匹配（`value=` vs `memory_value=`、`get_working_sync` 不存在）且从未接线，2026-12-19 删除；外部存储现仅 memory。
 
 ## 七、已知边界（一期不做，README_CONTEXT.md §7）
 

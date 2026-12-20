@@ -125,8 +125,10 @@ AppException 子类（§2 分类表），响应回统一信封 `{error, status_c
 
 | 事件 | data | 触发 | 任务落库状态 |
 |---|---|---|---|
-| `error` | `{"message": "..."}` | 输入守卫拒绝（流最前端）、执行异常、图内重复调用中断 `{"content","todo_id"}` | `failed` |
+| `error` | `{"message": "..."}` | 输入守卫拒绝（流最前端）、执行异常、图内安全检查/Supervisor 拒绝/失败收尾（`{"message"}`） | `failed` |
+| `error` | `{"content","todo_id","error_code"}` / `{"content","todo_id"}` | 图内坏计划拦截（带 error_code）、重复调用中断、LoopDetector 中断 | `failed` |
 | `stopped` | `{"message": "任务已被终止" / "任务已被用户中断"}` | 用户 abort、前端断连取消 | `failed`（"任务被取消"） |
+| `checkpoint_error` | `{"reason","count","detail","session_id"}` | 断点写库失败（reason=save_failed/version_conflict），每轮最多 3 条 | 不影响（任务照常跑，下次恢复回更早进度） |
 | `complete` | 结果 dict（`success:false` 也算终态） | 执行结束 | `success=false` → `failed`；否则 `completed` |
 
 非流式 `POST /execute/` 不用 SSE：守卫拒绝直接返回
@@ -167,6 +169,8 @@ AppException 管 HTTP 响应，本节管循环内 correction 分支（不走 HTT
 | `RISK_DENIED` | 风险门拒绝（`tool_approval_mode=deny` 且 risk∈write/exec/network） | `guard.ToolGuard.begin`（阶段三） |
 | `AMBIGUOUS_SIDE_EFFECT` | 崩溃残留的写操作无法确认是否生效，交回模型先核验再决定是否重做 | `execution_journal.open_journal`（阶段八，2026-11-18） |
 | `SYNTAX_ERROR` | `.py` 写入/编辑前两层校验失败（`ast.parse` 语法 + ruff F821 未定义名称），坏内容未落盘（磁盘保持原状） | `file_operations._validate_python_syntax`（2026-11-22 生产 P1） |
+| `EXIT_NONZERO` | 进程真执行了但退出码非零（测试未通过/脚本报错=业务结果≠工具故障，不计熔断） | `sandbox` 非零退出分支（2026-12-09 生产复盘 session_1795066602864） |
+| `STAGE_DENIED` | 规划期（stage=plan）提名执行期技能（skill.stage∉{plan,both} 或 risk≠read），与规划 prompt 技能清单同口径 | `guard.ToolGuard.begin` 阶段关卡 1.5（B2 第 0.5 关，2026-12-19；execute 期不受影响） |
 
 **本节专用检查单**：新增 code → `TOOL_ERROR_CODES` + 上表 + `planner._build_correction_hints`
 分支（如需专属修正策略）+ 测试断言。前端无需同步（增量字段，`error` 文案不变）。

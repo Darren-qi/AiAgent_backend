@@ -8,12 +8,12 @@
 
 | 规范术语 | 落点 | 说明 |
 |---|---|---|
-| step | `main_graph.py` `_execute_todo_with_loop()` 内一次 think→plan→execute→observe | 计数器 `self._ctx_step`（turn 内单调递增） |
+| step | `main_graph.py` `_execute_todo_with_loop()` 内一次 plan(含思考，阶段二合并)→execute→observe | 计数器 `self._ctx_step`（turn 内单调递增） |
 | turn | `AgentGraph.execute()` 一次调用（一个用户请求） | ContextManager 在此新建、在 `finally` 里 `on_turn_end` |
-| 上下文构建点 | hook 1：组 `thought_context` 之后、`planner.think()` 之前 | 每 step 重建（BuildResult） |
+| 上下文构建点 | hook 1：组 `thought_context` 之后、`planner.plan_action_with_feedback()`（阶段二合并调用）之前 | 每 step 重建（BuildResult） |
 | Observation 后 | hook 2：`last_error` 算出之后 | `on_observation()` 登记+预算+step 级 masking |
 | turn 后 | hook 3：`execute()` 的 `finally` | `on_turn_end()` 压缩/折叠——全量淘汰唯一入口 |
-| 外部存储 | `store.py`：`MemoryStore`（默认兜底） / `PgSaverStore` | 卸载原文，按 `external_ref` 恢复 |
+| 外部存储 | `store.py`：`MemoryStore`（默认兜底，实现 `ExternalStore` 协议可插拔） | 卸载原文，按 `external_ref` 恢复 |
 
 ## 2. 三钩子接入位置（main_graph.py）
 
@@ -50,7 +50,7 @@ hook3  execute() finally → on_turn_end() → 日志 saved/offloaded/folded →
 ContextManager(
     cfg=...,                       # 策略
     embed_fn=ZhipuEmbedder().embed_one,   # 向量层：智谱 embedding-3；无 ZHIPU_API_KEY 时传 None → 跳过向量召回
-    store=PgSaverStore(...),       # 外部存储：默认 MemoryStore 进程内兜底
+    store=MemoryStore(),           # 外部存储：默认 MemoryStore 进程内兜底
     summarizer=fn,                 # turn 级 LLM 摘要：注入后 _summarize_item 用之，否则确定性一行摘要
 )
 ```

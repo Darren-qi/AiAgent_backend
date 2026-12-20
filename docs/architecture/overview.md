@@ -1,7 +1,7 @@
 # 系统架构总览（LangGraph 后端）
 
 > 适用范围：`AiAgent_backend_langgraph`（:8000）。姊妹后端 `AiAgent_backend_autogen`（:8001）
-> 不在本文范围；两者共享前端协议，见仓库根 `CLAUDE.md`。
+> 不在本文范围；两者共享前端协议。
 > 关联文档：模块边界 [boundaries.md](boundaries.md)｜错误码 [../reference/error-codes.md](../reference/error-codes.md)｜
 > API 规范 [../reference/api-spec.yaml](../reference/api-spec.yaml)｜上下文管理速查 `README_CONTEXT.md`。
 
@@ -38,8 +38,8 @@ flowchart TB
             CORE["config.py Settings｜exceptions.py 异常体系｜security.py JWT"]
         end
         subgraph L3["智能体层 app/agent ★核心"]
-            G["graphs/：AgentGraph 主循环 + supervisor/safety/dynamic_subgraph"]
-            N["graphs/nodes/：intent_detector→planner→executor→replanner→integrator→guard"]
+            G["graphs/：AgentGraph 主循环 + supervisor（safety/dynamic_subgraph 死代码已删）"]
+            N["graphs/nodes/：intent_detector→planner→integrator→guard"]
             CTX["context/：ContextManager（按需加载/掩码/压缩/召回）"]
             MEM["memory/ + experience/：记忆、checkpoint、经验库"]
             LLM["llm/：factory + router + budget_manager（8 Provider）"]
@@ -48,14 +48,14 @@ flowchart TB
         end
         subgraph L4["数据层"]
             ORM["models/ + db/（SQLAlchemy async）"]
-            ALEMBIC["alembic/（9 个迁移）"]
+            ALEMBIC["alembic/（11 个迁移）"]
             PG[("PostgreSQL")]
             REDIS[("Redis")]
         end
         subgraph L5["安全层 app/security"]
             IG["input_guard 输入守卫"]
             OG["output_guard 输出守卫"]
-            SB["sandbox Docker 沙箱"]
+            SB["执行约束：argv 无 shell + 路径锚定（无 Docker 隔离）"]
         end
     end
 
@@ -228,12 +228,12 @@ sequenceDiagram
         G->>G: 意图/规划 → todos（on_step: planning/todos）
         loop 每个 todo（_execute_todo_with_loop）
             G->>CTX: hook1 on_step_start → BuildResult.prompt（think 前）
-            G->>N: planner.think → thought 事件
-            G->>N: planner.plan → planning / next_moves 事件
+            G->>N: planner.plan_action_with_feedback（思考+规划合并一次 LLM 调用）→ thought / planning 事件
+            G->>N: main_graph 决策落动作 → next_moves 事件
             G->>SK: 执行动作（技能/工具，文件真实落盘）
             G->>CTX: hook2 on_observation（登记+预算+step 级 masking）
             G->>G: observation / project_tree / context_usage 事件
-            G->>G: 失败→replanner 重规划；循环检测 LoopDetector
+            G->>G: 失败→plan_action_with_feedback 带 last_error 修正重规划；循环检测 LoopDetector
         end
         G->>CTX: hook3 finally on_turn_end（全量压缩唯一入口）
         G->>G: integrator → final_summary {summary, suggestions}
@@ -254,8 +254,8 @@ sequenceDiagram
 ### 6.2 图内执行模型（`main_graph.py`）
 
 `AgentGraph` 并非 `StateGraph` 的声明式 DAG，而是**类内命令式主循环**
-（`graphs/` 下 `supervisor_graph.py` / `safety_graph.py` / `dynamic_subgraph.py`
-提供监督决策、安全图与动态子图能力）：
+（`graphs/` 下 `supervisor_graph.py` 提供监督决策能力；
+`safety_graph.py` / `dynamic_subgraph.py` 为未接线死代码，2026-12-19 已删）：
 
 ```
 AgentGraph.execute()                      # 一次 turn = 一个用户请求
@@ -265,7 +265,7 @@ AgentGraph.execute()                      # 一次 turn = 一个用户请求
  │         while 未完成:
  │           hook1 → think(planner) → plan → next_moves
  │           → 执行动作（技能/工具）→ hook2 observation
- │           → 失败则 replanner；LoopDetector 防原地自旋
+ │           → 失败则修正重规划（plan_action_with_feedback feedback 段）；LoopDetector 防原地自旋
  │           → 30 轮上限 roundcap_judge 判"继续/终止"
  └─ integrator → final_summary → complete
 ```
@@ -273,7 +273,8 @@ AgentGraph.execute()                      # 一次 turn = 一个用户请求
 - **step**：`_execute_todo_with_loop()` 内一次 think→plan→execute→observe；
 - **turn**：`execute()` 一次调用；ContextManager 在此新建、`finally` 中 `on_turn_end`；
 - **on_step 回调**：图内一切对外可见状态都经 `on_step(step_type, data)` 发出，
-  端点侧翻译成 SSE 事件（16 种，清单见 api-spec.yaml）。
+  端点侧翻译成 SSE 事件（17 种，清单见 api-spec.yaml 与
+  [../reference/sse-events.md](../reference/sse-events.md)）。
 
 ### 6.3 端点侧事件桥（`endpoints/agent.py`）
 
@@ -322,7 +323,7 @@ event_stream() 循环：queue 取事件 yield；30s 无事件发 heartbeat；
 | 认证依赖 | `app/api/deps.py`、`app/core/security.py` |
 | Agent 执行入口 | `app/api/v1/endpoints/agent.py` |
 | 图主循环 | `app/agent/graphs/main_graph.py`（AgentGraph） |
-| 图节点 | `app/agent/graphs/nodes/{intent_detector,planner,executor,replanner,integrator,guard}.py` |
-| 上下文管理 | `app/agent/context/`、`README_CONTEXT.md`、根 `CONTEXT_MANAGER_PLAN.md` |
+| 图节点 | `app/agent/graphs/nodes/{intent_detector,planner,integrator,guard}.py` |
+| 上下文管理 | `app/agent/context/`、`README_CONTEXT.md` |
 | LLM 路由 | `app/agent/llm/{factory,router,budget_manager}.py` |
 | 黄金门禁 | `run_golden.py`、`tests/GOLDEN.md`、`tests/TESTCASES.md` |

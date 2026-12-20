@@ -24,7 +24,7 @@
 | 模型路由 | cost / quality / balance 三策略，按任务选模型 |
 | 数据 | PostgreSQL（asyncpg 异步会话）+ Redis + Alembic 手写编号迁移 |
 | 安全 | input_guard 入口守卫、output_guard 出口掩码、Docker 沙箱代码执行 |
-| 前端协议 | REST + SSE（29 种事件类型），Bearer JWT |
+| 前端协议 | REST + SSE（17 种事件类型），Bearer JWT |
 
 **分层架构**（依赖单向向下，10 条可执行边界规则 R1–R10）：
 
@@ -53,10 +53,10 @@ POST /api/v1/agent/execute/stream
       ├─ 意图检测 → planner 拆 todos（event: planning / todos）
       ├─ 按 todo 顺序推进 _execute_todo_with_loop()
       │    while 未完成:
-      │      hook1 上下文构建 → planner.think → plan → next_moves
+      │      hook1 上下文构建 → planner.plan（think+plan 合并一次调用）→ next_moves
       │      → 技能/工具真实执行（文件落盘）
       │      → hook2 observation 登记
-      │      → 失败 → replanner 重规划
+      │      → 失败 → 带 last_error 修正重规划
       │      → LoopDetector 防自旋 → 30 轮上限裁判
       ├─ hook3 finally: on_turn_end（全量压缩唯一入口）
       └─ integrator → final_summary
@@ -65,7 +65,7 @@ POST /api/v1/agent/execute/stream
 
 ### 2.2 工程设计点（面试可展开）
 
-1. **命令式主循环而非声明式 DAG**：Agent 的控制流是"按 todo 推进、失败重规划、动态轮次"，声明式静态图表达不了。我把 `AgentGraph` 做成类内命令式循环，同时保留 supervisor / safety / dynamic_subgraph 三种图能力做监督决策与动态子图。
+1. **命令式主循环而非声明式 DAG**：Agent 的控制流是"按 todo 推进、失败重规划、动态轮次"，声明式静态图表达不了。我把 `AgentGraph` 做成类内命令式循环，另保留 `SupervisorGraph` 做监督决策（早期设想的 safety / dynamic_subgraph 图是未接线死代码，已删除）。
 2. **step / turn 两级抽象**：turn = 一次用户请求（上下文管理的生命周期），step = 一次 think→plan→execute→observe（最小执行单元）。所有横切能力（上下文钩子、计费、循环检测）都挂在这两级上，避免散落。
 3. **多层防失控**（Agent 可靠性的核心）：
    - `LoopDetector`：三类异常模式检测——同一计划重复 ≥3 次（死循环）、计划两极振荡（反复切换方案）、连续无进展 ≥3 次；检测到即终止并给出 fallback_action（回退上结果/合并末两结果），而不是让任务空转烧钱；
@@ -155,7 +155,7 @@ POST /api/v1/agent/execute/stream
 
 ### 4.4 执行层：受控失败恢复
 
-- 节点失败 → replanner 带着 `last_error` 重规划（下一轮思考必须引用错误并重试原动作，不许绕圈烧轮次——有测试用例钉死这个行为）；
+- 节点失败 → `plan_action_with_feedback` 的 feedback 修正段带着 `last_error` 重规划（下一轮思考必须引用错误并重试原动作，不许绕圈烧轮次——有测试用例钉死这个行为）；
 - LoopDetector 终止 + fallback_action 兜底；
 - 异常中断同样记失败标记、保留断点（best-effort），支撑"失败后可续跑"；
 - `AppException` 之外，Agent 内部吞异常返回 `success=False` 的结果 dict，由端点侧决定落库 `failed` 与推 `error`——**图内不抛协议异常**，保持编排层纯净。
@@ -166,7 +166,7 @@ POST /api/v1/agent/execute/stream
 
 ### 5.1 黄金测试门禁（Golden Gate）
 
-- 场景化测试集：`TESTCASES.md` 15 个场景、68 条用例（人话版场景清单），发现新问题**先补用例再修**（先红后绿），用例永久保留；
+- 场景化测试集：`TESTCASES.md` 17 个场景、130 条用例（人话版场景清单），发现新问题**先补用例再修**（先红后绿），用例永久保留；
 - `run_golden.py` 统一门禁：退出码 0 = 无新增失败；`--fast` 跳过真实 LLM 做提交前快验；
 - 豁免唯一入口 `golden_allowlist.txt`，每条必写原因，**清单只能变短**——禁止为过门禁随手加豁免；
 - 每次改动跑全量，不允许只跑"觉得相关"的子集——防止修一个坏三个；
@@ -192,10 +192,10 @@ POST /api/v1/agent/execute/stream
 ## 6. 数据亮点（面试可引用的量化事实）
 
 - **8 家 Provider 统一工厂 + 3 策略路由**，按 cost/quality/balance 选型，用户级 API key 按 session→user 装载、失败回落系统 key；
-- **29 种 SSE 事件**构成完整的执行过程可视化协议；
+- **17 种 SSE 事件**构成完整的执行过程可视化协议；
 - **128K 预算、1.0 触发 / 0.5 压回**的上下文策略，22 条上下文专项测试覆盖 9 个必测用例（常驻项恒在/最近 N 步保护/压缩只在 turn 后/按 ref 恢复等）；
 - **LoopDetector 三类死循环模式** + 30 轮硬上限 + 末轮强制交付，多层防失控；
-- **黄金门禁 68 条用例**，基线从"建集前 23 failed + 27 errors"清零到门禁化管理；
+- **黄金门禁 130 条用例**，基线从"建集前 23 failed + 27 errors"清零到门禁化管理；
 - 降级点 12+ 处显式落地；`先落库再推终态` 等约定均有生产事故复盘支撑；
 - 生产实测：单会话 40+ 次 LLM 调用、累计 ~200k token 计费的长任务稳定跑完，上下文单请求水位与累计计费双口径可对账。
 
@@ -210,7 +210,7 @@ POST /api/v1/agent/execute/stream
 > "现场是长任务上下文爆掉。我做了三钩子的 ContextManager，关键决策有三个：压缩只在 turn 结束做（执行中途不做全量淘汰）、被淘汰的内容必须可恢复（external_ref）、整个组件失败只降级不阻塞。这三条都有测试钉着。"
 
 **收尾（体现方法论）**：
-> "我沉淀了一套原则：非关键路径降级、关键路径 fail-fast；先落库再推终态；新问题先补用例再修；豁免清单只能变短。这些不是文档里的口号，是代码里 12 处降级点、68 条用例和门禁退出码在执行。"
+> "我沉淀了一套原则：非关键路径降级、关键路径 fail-fast；先落库再推终态；新问题先补用例再修；豁免清单只能变短。这些不是文档里的口号，是代码里 12+ 处降级点、130 条用例和门禁退出码在执行。"
 
 ---
 

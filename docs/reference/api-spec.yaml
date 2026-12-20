@@ -221,10 +221,16 @@ paths:
       summary: 执行任务（SSE 流式，主链路）
       description: |
         `text/event-stream`。事件格式 `event: {name}\ndata: {json}\n\n`。
-        框架级事件：start / heartbeat / stopped / error / complete；
-        on_step 透传：planning / resumed / todos / todo_start / todo_complete /
+        事件全集 **17 种**（2026-12-19 逐发点核对，全字段清单见 `sse-events.md`）：
+        框架级 5：start / heartbeat / stopped / error / complete；
+        on_step 透传 12：planning / resumed / todos / todo_start / todo_complete /
         thought / next_moves / observation / project_tree / final_summary /
-        context_usage（共 16 种）。
+        context_usage / checkpoint_error（error / complete 两通道共用名，去重合计 17）。
+        checkpoint_error：断点写库失败才发（reason=save_failed|version_conflict），
+        data={"reason","count","detail","session_id"}，每轮最多 3 条。
+        注意：正常完成时流里有 **两条 complete**（图内 {"result"} 先到、端点完整
+        结果 dict 后到，以后者为终态）；图内 error 非终态，其后仍推 complete
+        （success=false）。
         终态语义：complete=正常结束（success:false 时落库 failed）；error=异常；
         stopped=用户中断/断连。**先落库再推终态事件**。
       requestBody:
@@ -246,10 +252,13 @@ paths:
                 data: {"todos":[{"id":"t1","title":"建目录","status":"pending"}]}
 
                 event: final_summary
-                data: {"summary":"已完成","suggestions":["下一步A"],"success":true}
+                data: {"summary":"已完成","suggestions":["下一步A"],"success":true,"sources":[]}
 
                 event: complete
-                data: {"success":true,"result":"..."}
+                data: {"result":"..."}
+
+                event: complete
+                data: {"success":true,"result":"...","error":null,"intent":"...","routing_mode":"unified","execution_stats":{"iterations":3,"max_iterations":15,"failed_steps":0,"termination_reason":null}}
         '401':
           description: 未登录
   /api/v1/agent/status/{task_id}:
