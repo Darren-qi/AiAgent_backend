@@ -23,6 +23,8 @@ TOOL_ERROR_CODES = (
     "RISK_DENIED",        # 风险门拒绝（APPROVAL_MODE=deny，阶段三）
     "AMBIGUOUS_SIDE_EFFECT",  # 崩溃残留的写操作无法确认是否生效（阶段八，2026-11-18）
     "SYNTAX_ERROR",        # .py 写入前 ast.parse 拦截，坏内容不落盘（2026-11-22 生产 P1）
+    "EXIT_NONZERO",        # 进程真执行了但退出码非零（业务结果≠工具故障，2026-12-09）
+    "STAGE_DENIED",        # 规划期提名执行期技能（B2 第 0.5 关，2026-12-19）
 )
 
 

@@ -131,6 +131,22 @@ class Settings(BaseSettings):
         """判断 SMTP 是否已配置"""
         return bool(self.smtp_host and self.smtp_user and self.smtp_password)
 
+    # 邮箱验证码策略（注册/找回密码/绑定邮箱共用，2026-12-10 阶段1）
+    email_code_expire_minutes: int = Field(
+        default=5, ge=1, le=60, description="验证码有效期(分钟)"
+    )
+    email_code_max_attempts: int = Field(
+        default=5, ge=1, le=20, description="验证码最大尝试次数"
+    )
+    email_code_send_interval_seconds: int = Field(
+        default=60, ge=10, description="同邮箱同用途发送最小间隔(秒)"
+    )
+    # 开发回显：SMTP 未配置时把验证码打到日志代替真发信（本地全链路测试用）。
+    # 显式开关：生产 .env 不设此项即永不回显，防验证码落生产日志。
+    email_dev_echo: bool = Field(
+        default=False, description="SMTP未配置时验证码回显到日志（仅开发）"
+    )
+
     # =========================================
     # 日志配置
     # =========================================
@@ -148,7 +164,7 @@ class Settings(BaseSettings):
     context_compress_target_ratio: float = Field(default=0.5, description="压缩回目标比例")
     context_protect_recent_steps: int = Field(default=2, description="最近 N step 保护")
     context_turn_compress_min_steps: int = Field(default=10, description="长循环折叠阈值")
-    context_external_store: str = Field(default="memory", description="外部存储 memory|pgsaver")
+    context_external_store: str = Field(default="memory", description="外部存储（当前仅 memory；其他值静默回落 memory）")
     context_recall_enabled: bool = Field(default=True, description="是否启用跨步召回")
     context_recall_mode: str = Field(default="trigger+vector", description="off|trigger_only|trigger+vector")
     context_similarity_threshold: float = Field(default=0.5, description="向量召回相似度阈值")
@@ -180,6 +196,20 @@ class Settings(BaseSettings):
     tool_consecutive_fail_limit: int = Field(
         default=2,
         description="工具级连续失败熔断阈值：连续失败 N 次后第 N+1 次调用被拒（与调用级同 call_key≥3 并存）"
+    )
+    tool_consecutive_fail_cooldown: int = Field(
+        default=120,
+        description="熔断冷却秒数：达阈值后拒绝窗只持续该时长，冷却结束自动放行一次探测（半开）；"
+                    "<=0 = 永久熔断直到成功一次（旧行为）",
+    )
+    tool_fail_exempt_codes: str = Field(
+        default="AMBIGUOUS_SIDE_EFFECT,MISSING_PARAM,INVALID_TYPE,PATH_ESCAPE,EXIT_NONZERO",
+        description="不计入连续失败熔断的 error_code（业务结果/参数形态错不算工具故障）",
+    )
+    observe_fast_max_chars: int = Field(
+        default=2000,
+        description="observe 快路径阈值：写类动作成功且 data 序列化 ≤N 字符时确定性直填、"
+        "不调 LLM observe；超长/读类/判不了走 LLM 兜底（阶段三 2026-12-09）",
     )
     tool_deny_risks: str = Field(
         default="",

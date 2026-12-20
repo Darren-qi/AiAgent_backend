@@ -80,7 +80,13 @@ class ExperienceReranker:
     def filter_by_threshold(
         self,
         experiences: list[Experience],
-        threshold: float = 0.3
+        threshold: float = 0.3,
+        query: str = "",
+        context: dict[str, Any] | None = None,
     ) -> list[Experience]:
-        """过滤低分经验"""
-        return [exp for exp in experiences if exp.success_count >= threshold]
+        """过滤低分经验（按 _calculate_score 综合分与 threshold 比较）"""
+        return [
+            exp
+            for exp in experiences
+            if self._calculate_score(exp, query, context or {}) >= threshold
+        ]

@@ -63,6 +63,35 @@ async def test_read_after_write_same_files_is_skipped(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_read_after_write_injects_disk_content(monkeypatch, tmp_path):
+    """P0 同款回注（2026-12-10，对齐 duplicate_read 2026-11-25 修法）：
+    跳过写后读回时把磁盘当前内容随反馈带回——"内容还在上下文"会被
+    ContextManager 折叠证伪，不回注模型断粮就重试读。"""
+    (tmp_path / "t1" / "app").mkdir(parents=True)
+    (tmp_path / "t1" / "app" / "a.py").write_text("A = 42", encoding="utf-8")
+    monkeypatch.setattr(
+        "app.agent.skills.file_operations.skill.get_tasks_dir", lambda: tmp_path)
+    spy = _LoaderSpy()
+    monkeypatch.setattr(
+        "app.agent.skills.core.progressive_loader.get_loader", lambda: spy)
+    g = _graph()
+
+    await g._execute_single_step(
+        {"action": "file_operations",
+         "params": {"operation": "write",
+                    "files": [{"path": "app/a.py", "content": "A = 42"}]}},
+        task_path="t1", session_id="s")
+    res = await g._execute_single_step(
+        {"action": "file_operations",
+         "params": {"operation": "read", "path": "app/a.py"}},
+        task_path="t1", session_id="s")
+    assert len(spy.calls) == 1, "写后读回仍执行了"
+    data = res.get("data") or {}
+    assert data.get("skipped") == "read_after_write"
+    assert "A = 42" in str(data.get("content", "")), "跳过未回注磁盘内容"
+
+
+@pytest.mark.asyncio
 async def test_read_other_file_not_skipped(monkeypatch):
     spy = _LoaderSpy()
     monkeypatch.setattr(

@@ -22,18 +22,21 @@ COMPLETION_SUMMARY_PROMPT = """你是任务执行总结专家。请为以下任�
 {results}
 
 ## 输出要求
-请按以下格式生成总结（没有对应内容的节可以省略，**「建议下一步」除外，必须输出，且放在最前面先写**）：
+直接输出面向用户的最终内容本身：与任务相关的关键信息/结果要点 + 针对用户提问的总结分析，
+写成自然流畅的正文（可用列表分点）。不要写过程汇报式分节——不输出「实现内容」「执行效果」
+「优化建议」这类标题，也不要以套话复述任务执行过程。
 
-### 建议下一步（必须输出）
+若任务是联网咨询/新闻检索：正文必须是**已知信息综述**——把「检索到的网页」原文里与事件相关的
+关键事实（人名、时间、地点、事件进展、数据）具体写出，并按引用要求标注 [n] 来源序号；
+禁止写「公开报道信息较为有限」这类空话（除非网页条目里确实没有任何与事件相关的内容），
+也禁止建议用户换个检索词重查。
+
+没有对应内容的节可以省略，**「建议下一步」除外，必须输出，放在正文最后**：
+
+### 建议下一步（必须输出，放最后）
 - 基于当前任务，推荐 2-3 个合理的后续操作
 - 用简洁的语言描述
-
-### 实现内容
-- 列出完成的主要功能/工作
-
-### 执行效果
-- 描述达到的效果
-- 如有数据，说明关键指标
+- 禁止建议"换检索词/换个说法重新搜索"这类重试检索的建议——检索已由系统自动多路改写并筛选，直接基于已有结果给内容层面的建议（如深入某个方向、关注某条线索）
 
 ### 未完成/受限（如有）
 - 只依据「状态」非 ✅ 的待办，或执行中明确的降级/取消/失败来写
@@ -42,9 +45,10 @@ COMPLETION_SUMMARY_PROMPT = """你是任务执行总结专家。请为以下任�
 - 所有待办均为 ✅ 时省略本节
 - 没有则省略本节，不要编造
 
-### 优化建议（如有）
-- 对已实现部分可优化/进一步修改的方向，用一两句话点到为止
-- 没有则省略本节，不要编造
+### 引用要求（仅当提供了「网页检索来源」时）
+- 正文内容若来自下列来源，在对应句子末尾标注 [1]、[2]（序号对应该来源）
+- 只在确实引用了该来源信息时才标注；未引用的序号不要出现
+- 禁止编造来源列表中没有的序号
 
 请生成总结："""
 
@@ -85,8 +89,15 @@ class Integrator(LLMChatMixin):
 
     def _format_single_result(self, result: Any) -> str:
         if isinstance(result, dict):
+            c = result.get("content")
+            if c:
+                return str(c)
+            # content 缺失/None：退回执行摘要，绝不返回字面 "None"
+            inner = result.get("result")
+            if isinstance(inner, dict) and inner.get("summary"):
+                return str(inner["summary"])
             if "content" in result:
-                return str(result["content"])
+                return str(result)
             return str(result)
         return str(result)
 
@@ -128,7 +139,8 @@ class Integrator(LLMChatMixin):
         self,
         task: str,
         todos: list[dict[str, Any]],
-        results: list[dict[str, Any]]
+        results: list[dict[str, Any]],
+        sources: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """
         生成任务完成总结
@@ -137,14 +149,25 @@ class Integrator(LLMChatMixin):
             task: 用户原始任务
             todos: 待办列表
             results: 执行结果
+            sources: 网页检索来源 [{title, url}]，有值时提示词要求正文按 [n] 标注引用
 
         Returns:
-            总结字典 {summary, suggestions}
+            总结字典 {summary, suggestions, sources}
         """
         logger.info("[Integrator] 生成完成总结")
 
         # 格式化结果
         results_str = self._format_todos_results(todos, results)
+
+        # 网页检索来源块（无来源时为空串，提示词里"引用要求"节自然不生效）
+        sources = [s for s in (sources or [])
+                   if isinstance(s, dict) and str(s.get("url") or "").startswith(("http://", "https://"))]
+        sources_block = ""
+        if sources:
+            sources_block = "\n## 网页检索来源（正文引用时标注对应序号）\n" + "\n".join(
+                f"[{i}] {s.get('title') or s.get('url')} — {s.get('url')}"
+                for i, s in enumerate(sources, 1)
+            ) + "\n"
 
         # 尝试使用 LLM 生成总结（llm_factory property 惰性初始化；
         # 此前守卫误写成 self._llm_factory 字段恒 None → LLM 路径从未执行）
@@ -153,6 +176,12 @@ class Integrator(LLMChatMixin):
                 task=task,
                 results=results_str
             )
+            if sources_block:
+                # 来源块插在"请生成总结"之前，让 LLM 看到序号↔URL 映射
+                prompt = prompt.replace(
+                    "请生成总结：",
+                    sources_block + "\n请生成总结：", 1,
+                )
 
             response = await self._llm_chat(
                 messages=[{"role": "user", "content": prompt}],
@@ -177,13 +206,14 @@ class Integrator(LLMChatMixin):
             return {
                 "summary": summary,
                 "suggestions": suggestions,
-                "success": True
+                "success": True,
+                "sources": sources,
             }
         except Exception as e:
             logger.warning(f"[Integrator] LLM 总结生成失败: {e}")
 
         # 降级：生成简单总结
-        return self._generate_simple_summary(task, todos, results)
+        return self._generate_simple_summary(task, todos, results, sources=sources)
 
     @staticmethod
     def _match_result(
@@ -261,6 +291,20 @@ class Integrator(LLMChatMixin):
                 # 结果切在句子中间，总结 LLM 据实写出"结果描述被截断"的假未完成
                 # （2026-11-26 生产 session_1795066602864 CI 轮）
                 parts.append(f"  结果: {summary[:600]}")
+            # search 类：把检索到的网页条目（title+snippet）原样带给总结，
+            # 否则综述只有执行摘要、没有网页原文，只能写出"公开报道信息
+            # 较为有限"这类无米之炊（2026-12-12 任务139 用户反馈）
+            _nested = result.get("result") if isinstance(result, dict) else None
+            _data = _nested.get("data") if isinstance(_nested, dict) else None
+            _web = _data.get("results") if isinstance(_data, dict) else None
+            if isinstance(_web, list) and _web:
+                parts.append("  检索到的网页（综述须基于以下原文）:")
+                for _i, _x in enumerate(_web[:15], 1):
+                    if isinstance(_x, dict):
+                        _t = str(_x.get("title") or "").strip()
+                        _s = str(_x.get("snippet") or "").strip()[:150]
+                        if _t:
+                            parts.append(f"  [{_i}] {_t} | {_s}")
 
         return "\n".join(parts)
 
@@ -314,7 +358,8 @@ class Integrator(LLMChatMixin):
         self,
         task: str,
         todos: list[dict[str, Any]],
-        results: list[dict[str, Any]]
+        results: list[dict[str, Any]],
+        sources: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """生成简单的总结（降级方案）"""
         # 按 todo_id 对齐（与 _format_todos_results 同因：恢复执行时
@@ -350,5 +395,6 @@ class Integrator(LLMChatMixin):
         return {
             "summary": summary,
             "suggestions": suggestions,
-            "success": completed == total
+            "success": completed == total,
+            "sources": sources or [],
         }

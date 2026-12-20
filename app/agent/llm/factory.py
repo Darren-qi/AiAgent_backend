@@ -16,11 +16,58 @@ except ImportError:
 # scope 由 main_graph 每 turn 开始时 set_usage_scope(task_id or session_id)，
 # factory 侧优先取 scope（task_id 可能为 None 或残留上轮值），保证与 reset 同 key。
 # 全部 try/except 兜底：追踪失败绝不影响 LLM 调用本身。
+import asyncio
 import contextvars
+import logging
+import re
 
 from app.agent.llm.budget_manager import BudgetManager
 from app.agent.llm.router import ModelRouter
 from app.agent.llm.types import ChatRequest, LLMResponse, ModelProvider
+
+logger = logging.getLogger(__name__)
+
+# ── B1 层1（2026-12-19）：LLM 单请求瞬态重试 ─────────────────────────
+# 429/5xx/超时/连接类错误 → 指数退避重试；其余（参数错、鉴权错、预算）
+# 立即抛。只重试"外层调用"：失败尝试在 record_usage 之前抛出，不会重复计费。
+_TRANSIENT_STATUS = frozenset({429, 500, 502, 503, 504})
+# 每次瞬态失败后的等待秒数（attempt 1、2）；测试可 patch
+_RETRY_DELAYS = (1.0, 2.0)
+_TRANSIENT_NAME_HINTS = ("RateLimit", "Timeout", "Connection")
+_TRANSIENT_TEXT_RE = re.compile(r"error code: (429|500|502|503|504)\b", re.I)
+
+
+def _is_transient_llm_error(exc: BaseException) -> bool:
+    """判定 LLM 调用异常是否瞬态可重试。
+
+    沿 __cause__/__context__ 链回溯（DeepSeek 等 provider 把原始
+    httpx/openai 异常包进 RuntimeError，原始异常在链上）；
+    按 status_code / 异常类名 / 包装文案三信号判定，不猜非瞬态错误。
+    """
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        e = stack.pop()
+        if id(e) in seen:
+            continue
+        seen.add(id(e))
+        st = getattr(e, "status_code", None)
+        if st in _TRANSIENT_STATUS:
+            return True
+        resp = getattr(e, "response", None)
+        rst = getattr(resp, "status_code", None) if resp is not None else None
+        if rst in _TRANSIENT_STATUS:
+            return True
+        name = type(e).__name__
+        if any(h in name for h in _TRANSIENT_NAME_HINTS):
+            return True
+        if _TRANSIENT_TEXT_RE.search(str(e)):
+            return True
+        if e.__cause__ is not None:
+            stack.append(e.__cause__)
+        if e.__context__ is not None:
+            stack.append(e.__context__)
+    return False
 
 _usage_scope: contextvars.ContextVar = contextvars.ContextVar(
     "llm_usage_scope", default="")
@@ -246,16 +293,37 @@ class LLMFactory:
             await budget_manager.record_usage(result.cost)
             return result
 
-        # 如果有 task_id 且未被取消，使用可取消的调用
-        if task_id and not cancel_signal.is_cancelled(task_id):
-            response = await cancellable_chat(
-                coro_factory=_do_chat,
-                task_id=task_id,
-                timeout=timeout,
-            )
-        else:
-            response = await _do_chat()
+        # 瞬态重试（B1 层1）：429/5xx/超时/连接错 → 指数退避，最多 2 次重试；
+        # 取消（CancelledError 是 BaseException，except Exception 不捕获）与
+        # 非瞬态错误立即抛。预算不足已在上方 check_budget 拦截。
+        last_exc: Exception | None = None
+        response: LLMResponse | None = None
+        for attempt in range(len(_RETRY_DELAYS) + 1):
+            try:
+                # 如果有 task_id 且未被取消，使用可取消的调用
+                if task_id and not cancel_signal.is_cancelled(task_id):
+                    response = await cancellable_chat(
+                        coro_factory=_do_chat,
+                        task_id=task_id,
+                        timeout=timeout,
+                    )
+                else:
+                    response = await _do_chat()
+                break
+            except Exception as e:  # noqa: BLE001 - 按瞬态判定分流
+                last_exc = e
+                if attempt >= len(_RETRY_DELAYS) or not _is_transient_llm_error(e):
+                    raise
+                delay = _RETRY_DELAYS[attempt]
+                logger.warning(
+                    "[LLM] 瞬态错误 %.1fs 后重试（attempt=%d/%d）: %s",
+                    delay, attempt + 1, len(_RETRY_DELAYS),
+                    f"{type(e).__name__}: {str(e)[:120]}",
+                )
+                await asyncio.sleep(delay)
 
+        if response is None:  # 循环 break 必带 response；防御性兜底
+            raise last_exc or RuntimeError("LLM 调用无返回")
         return response
 
     def get_available_models(self) -> list:

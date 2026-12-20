@@ -502,13 +502,20 @@ class ProgressiveSkillLoader:
             logger.info("[ProgressiveLoader] 技能已重新上架: %s", name)
         return was
 
-    async def execute(self, name: str, params: dict[str, Any]) -> "SkillResult":
+    async def execute(
+        self,
+        name: str,
+        params: dict[str, Any],
+        stage: str = "execute",
+    ) -> "SkillResult":
         """
         执行 Skill（动态加载模块）
 
         Args:
             name: Skill 名称
             params: 执行参数
+            stage: 当前阶段（"plan"/"execute"，默认 "execute"）——透传给
+                tool_guard.begin 的阶段关卡（B2 第 0.5 关）
 
         Returns:
             SkillResult 对象
@@ -521,9 +528,10 @@ class ProgressiveSkillLoader:
         op_ctx = params.pop("_op_ctx", None) if isinstance(params, dict) else None
 
         # 阶段三：RunGuard 单检查点（替换原 validate_params_structure L5 闸门；
-        # 语义不变——不通过不进 skill）。顺序：白名单→契约/类型→路径/URL 约束
+        # 语义不变——不通过不进 skill）。顺序：阶段关卡（B2 第 0.5 关，仅
+        # stage="plan" 生效）→白名单→契约/类型→路径/URL 约束
         # →连续失败熔断→风险门。拒绝返回结构化 code 走 correction。
-        deny = tool_guard.begin(name, params)
+        deny = tool_guard.begin(name, params, stage=stage)
         if deny:
             logger.warning(
                 "[ProgressiveLoader] 守卫拒绝 skill=%s code=%s: %s",
@@ -624,8 +632,7 @@ class ProgressiveSkillLoader:
 
         # 阶段五：瞬态重试——按 registry retry 元数据（幂等 read/list 类
         # retry≥1，写类默认 0）。只重试"执行期失败"（EXEC_FAILED 或未分类），
-        # 结构类拒绝（MISSING_PARAM 等）确定性失败不重试；不复活
-        # _execute_sequential_with_retry 死代码，loader 层轻量实现。
+        # 结构类拒绝（MISSING_PARAM 等）确定性失败不重试；loader 层轻量实现。
         meta = self._index.get(name)
         max_retry = max(0, int(getattr(meta, "retry", 0) or 0)) if meta else 0
         attempts = 1 + max_retry

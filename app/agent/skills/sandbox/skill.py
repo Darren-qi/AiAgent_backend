@@ -217,6 +217,9 @@ class SandboxSkill(BaseSkill):
             success=False,
             data=data,
             error=_err,
+            # 业务结果（进程真跑了、退出码非零）≠ 工具故障：不进熔断计数，
+            # 否则"测试没过"攒 2 次就把 sandbox 焊死（2026-12-09 复盘）
+            error_code="EXIT_NONZERO",
             metadata={"friendly_action": friendly},
         )
 

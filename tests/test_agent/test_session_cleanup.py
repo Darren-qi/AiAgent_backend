@@ -201,3 +201,166 @@ class TestCleanupSession:
         assert out["dirs"] == [str(tasks_root / "mine_only")]
         assert (tasks_root / "shared_project" / "a.py").exists(), "共享目录必须保留"
         assert not (tasks_root / "mine_only").exists()
+
+
+# =============================================
+# 孤儿任务目录启动清扫 sweep_orphan_tasks_dirs（C1，2026-12-19）
+# =============================================
+
+import os
+import time
+from pathlib import Path
+
+
+def _age_tree(root: Path, days: float) -> None:
+    """把目录树（含自身）mtime 全部拨老。"""
+    old = time.time() - days * 86400
+    for p in [root, *root.rglob("*")]:
+        os.utime(p, (old, old))
+
+
+class RaisingDB:
+    """execute 直接抛 —— 清扫必须 fail-safe（读不到引用就不动磁盘）。"""
+
+    async def execute(self, stmt, params=None):
+        raise RuntimeError("db down")
+
+    async def commit(self):
+        pass
+
+
+class TestSweepOrphanTasksDirs:
+    @pytest.mark.asyncio
+    async def test_orphan_old_dir_moved_to_trash(self, tasks_root):
+        """核心例：>7 天且无 SessionContext 引用 → 移 tasks/_trash（只移不删）。"""
+        orphan = tasks_root / "auto_project_old"
+        orphan.mkdir()
+        (orphan / "main.py").write_text("print()")
+        _age_tree(orphan, 8)
+        db = FakeDB(ctx_values=[])
+
+        n = await sc.sweep_orphan_tasks_dirs(db)
+
+        assert n == 1
+        assert not orphan.exists()
+        moved = tasks_root / "_trash" / "auto_project_old"
+        assert (moved / "main.py").read_text() == "print()", "只移不删，内容原样保留"
+
+    @pytest.mark.asyncio
+    async def test_referenced_old_dir_kept(self, tasks_root):
+        """有 SessionContext 引用的目录再老也不动。"""
+        in_use = tasks_root / "auto_project_inuse"
+        in_use.mkdir()
+        (in_use / "a.py").write_text("a")
+        _age_tree(in_use, 30)
+        db = FakeDB(ctx_values=['"auto_project_inuse"'])
+
+        n = await sc.sweep_orphan_tasks_dirs(db)
+
+        assert n == 0
+        assert (in_use / "a.py").exists()
+
+    @pytest.mark.asyncio
+    async def test_shared_dir_of_two_sessions_kept(self, tasks_root):
+        """共享目录（两个会话都引用）：跳过，复用级联的共享校验口径。"""
+        shared = tasks_root / "auto_project_shared"
+        shared.mkdir()
+        _age_tree(shared, 30)
+        db = FakeDB(ctx_values=['"auto_project_shared"', '"auto_project_shared"'])
+
+        n = await sc.sweep_orphan_tasks_dirs(db)
+
+        assert n == 0
+        assert shared.exists()
+
+    @pytest.mark.asyncio
+    async def test_fresh_dir_kept(self, tasks_root):
+        """新鲜目录（无引用也不到 7 天）→ 不动。"""
+        fresh = tasks_root / "auto_project_fresh"
+        fresh.mkdir()
+        db = FakeDB(ctx_values=[])
+
+        n = await sc.sweep_orphan_tasks_dirs(db)
+
+        assert n == 0
+        assert fresh.exists()
+
+    @pytest.mark.asyncio
+    async def test_age_uses_newest_file_activity(self, tasks_root):
+        """目录老但文件新写过 → 不算孤儿（按整树最新 mtime 判龄）。"""
+        active = tasks_root / "auto_project_active"
+        active.mkdir()
+        os.utime(active, (time.time() - 30 * 86400,) * 2)
+        (active / "fresh.txt").write_text("x")  # 内容是新的
+        db = FakeDB(ctx_values=[])
+
+        n = await sc.sweep_orphan_tasks_dirs(db)
+
+        assert n == 0
+        assert active.exists()
+
+    @pytest.mark.asyncio
+    async def test_trash_and_hidden_dirs_never_swept(self, tasks_root):
+        """_trash 自身与隐藏目录是清扫禁区（否则把回收站搬进回收站）。"""
+        trash = tasks_root / "_trash"
+        trash.mkdir()
+        (trash / "auto_project_junk").mkdir()
+        _age_tree(trash, 30)
+        hidden = tasks_root / ".cache"
+        hidden.mkdir()
+        _age_tree(hidden, 30)
+        db = FakeDB(ctx_values=[])
+
+        n = await sc.sweep_orphan_tasks_dirs(db)
+
+        assert n == 0
+        assert (trash / "auto_project_junk").exists()
+        assert hidden.exists()
+
+    @pytest.mark.asyncio
+    async def test_symlink_candidate_not_moved(self, tasks_root, tmp_path):
+        """symlink 逃逸：不得把指向 tasks/ 外的目标搬进 _trash。"""
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("x")
+        link = tasks_root / "auto_project_evil"
+        link.symlink_to(outside, target_is_directory=True)
+        _age_tree(outside, 30)
+        db = FakeDB(ctx_values=[])
+
+        n = await sc.sweep_orphan_tasks_dirs(db)
+
+        assert n == 0
+        assert (outside / "keep.txt").exists()
+
+    @pytest.mark.asyncio
+    async def test_trash_name_collision_gets_suffix(self, tasks_root):
+        """_trash 里已有同名目录 → 加序号后缀，不覆盖不合并。"""
+        orphan = tasks_root / "auto_project_dup"
+        orphan.mkdir()
+        (orphan / "new.txt").write_text("new")
+        _age_tree(orphan, 8)
+        trash = tasks_root / "_trash"
+        trash.mkdir()
+        old = trash / "auto_project_dup"
+        old.mkdir()
+        (old / "old.txt").write_text("old")
+        db = FakeDB(ctx_values=[])
+
+        n = await sc.sweep_orphan_tasks_dirs(db)
+
+        assert n == 1
+        assert (old / "old.txt").read_text() == "old", "旧回收物不得被覆盖"
+        assert (trash / "auto_project_dup.1" / "new.txt").read_text() == "new"
+
+    @pytest.mark.asyncio
+    async def test_db_error_fails_safe(self, tasks_root):
+        """读不到引用表 → 什么都不动（fail-safe），返回 0 不抛。"""
+        orphan = tasks_root / "auto_project_unverified"
+        orphan.mkdir()
+        _age_tree(orphan, 30)
+
+        n = await sc.sweep_orphan_tasks_dirs(RaisingDB())
+
+        assert n == 0
+        assert orphan.exists()

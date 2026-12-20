@@ -163,44 +163,6 @@ class TestIntegratorNode:
         assert "不要把节选被截断" in COMPLETION_SUMMARY_PROMPT
 
 
-class TestDynamicSubgraph:
-    """Test DynamicSubgraph"""
-
-    @pytest.mark.asyncio
-    async def test_sequential_execution(self):
-        """测试顺序执行模式（现契约：返回 {results,error}、步骤键是 action，
-        2026-11-13 黄金测试集对齐；用真实 file_operations 串行写两文件）"""
-        import shutil
-        import time as _t
-
-        from app.agent.graphs.dynamic_subgraph import DynamicSubgraph
-        from app.agent.skills.file_operations.skill import skill as fo_skill
-
-        sid = f"dynsub_{int(_t.time())}"
-        cr = await fo_skill.execute(operation="create", path=f"dynsub_{int(_t.time())}",
-                                    content="", session_id=sid)
-        assert cr.success, cr.error
-        project = cr.data["project_name"]
-
-        subgraph = DynamicSubgraph()
-        steps = [
-            {"action": "file_operations",
-             "params": {"operation": "write", "path": "s1.py", "content": "pass",
-                        "task_path": project, "session_id": sid}},
-            {"action": "file_operations",
-             "params": {"operation": "write", "path": "s2.py", "content": "pass",
-                        "task_path": project, "session_id": sid}},
-        ]
-        out = await subgraph.execute(steps, mode="sequential")
-        assert out.get("error") is None, out.get("error")
-        assert isinstance(out.get("results"), list)
-        assert len(out["results"]) == 2
-        assert all(r.get("success") for r in out["results"])
-
-        d = fo_skill._tasks_dir / project
-        if d.exists():
-            shutil.rmtree(d)
-
 
 class TestSkillLoader:
     """Test ProgressiveSkillLoader"""

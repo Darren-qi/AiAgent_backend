@@ -31,7 +31,7 @@ INTENT_TYPES = {
     },
     "search": {
         "keywords": ["搜索", "查询", "查找", "搜索一下", "找一下", "search", "find"],
-        "description": "信息搜索与检索"
+        "description": "信息搜索与检索（含需要联网查最新信息、网页资料的问题）"
     },
     "notification": {
         "keywords": ["通知", "发送", "提醒", "提醒我", "发消息", "notify", "send", "remind"],
@@ -66,7 +66,7 @@ class IntentDetector(LLMChatMixin):
 - **crawler**: 网页数据爬取、抓取网站内容
 - **code**: 代码编写、代码生成、编程任务
 - **analysis**: 数据分析、统计、报告生成
-- **search**: 信息搜索、查询、查找
+- **search**: 信息搜索、查询、查找（含需要联网检索最新信息、网页资料的问题）
 - **notification**: 通知发送、消息提醒
 - **file_ops**: 文件操作、下载、上传
 - **data**: 数据处理、转换、清洗
@@ -79,6 +79,8 @@ class IntentDetector(LLMChatMixin):
 - **confidence**: 置信度（0.0-1.0）
 - **reasoning**: 简要推理过程
 - **suggested_actions**: 建议的后续操作
+- **deliverable**: 产出形态判断——仅当用户**明确点名**要求生成/保存/导出文件（如"写成文件""保存到""生成报告文档"）时为 "file"；
+  其余一律 "answer"（包括联网查资料、问答、资讯综述这类"回答本身就是产出"的任务）
 
 示例输入: "帮我爬取某网站的新闻标题"
 示例输出:
@@ -87,7 +89,8 @@ class IntentDetector(LLMChatMixin):
     "all_intents": ["crawler", "data"],
     "confidence": 0.95,
     "reasoning": "用户明确提到'爬取'和'网站'，这是典型的爬虫任务",
-    "suggested_actions": ["http_client", "process_data"]
+    "suggested_actions": ["http_client", "process_data"],
+    "deliverable": "file"
 }
 
 请分析以下用户任务："""
@@ -187,6 +190,13 @@ class IntentDetector(LLMChatMixin):
         return {
             "primary_intent": primary,
             "all_intents": normalized_intents,
+            # 产出形态（联网咨询=answer → 执行层禁止写文件）；LLM 没答
+            # 或答了未知值一律 None（不拦截，保持旧行为）
+            "deliverable": (
+                "file" if str(result.get("deliverable") or "").lower() == "file"
+                else "answer" if str(result.get("deliverable") or "").lower() == "answer"
+                else None
+            ),
             "confidence": float(result.get("confidence", 0.7)),
             "reasoning": result.get("reasoning", ""),
             "suggested_actions": result.get("suggested_actions", []),

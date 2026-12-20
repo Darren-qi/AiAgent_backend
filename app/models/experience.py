@@ -43,10 +43,9 @@ class ExperienceModel(Base, IDMixin, TimestampMixin):
         - 优化执行策略
         - 学习最佳实践
 
-    检索方式:
-        - 向量相似度检索 (pgvector)
-        - BM25 关键词检索
-        - 混合检索 (向量 + BM25)
+    检索方式（2026-12-19 现状）:
+        - 当前：子串/关键词检索（ILIKE，见 agent/experience/pg_store.py，零 LLM 调用）
+        - 二期：pgvector 向量相似度检索（加 embedding 列 + 迁移后排期）
     """
 
     __tablename__ = "experiences"

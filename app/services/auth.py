@@ -62,14 +62,35 @@ class AuthService:
 
         return user, token
 
-    async def register(self, user_data: UserCreate) -> tuple[User, Token]:
+    async def register(self, user_data: UserCreate, email_code: str) -> tuple[User, Token]:
         """
-        用户注册
+        用户注册（2026-12-10 阶段2：邮箱验证码闭环）。
 
-        创建新用户并生成令牌。
+        先验邮箱验证码（purpose=register，校验成功即作废该码），通过才
+        创建新用户并生成令牌（email_verified=True）；并发下邮箱/用户名
+        唯一冲突转 EmailAlreadyExistsException（409）。
         """
-        # 创建用户
-        user = await self.user_service.create_user(user_data)
+        from sqlalchemy.exc import IntegrityError
+
+        from app.core.email_service import CodeVerifyError, EmailVerificationService
+        from app.core.exceptions import BadRequestException, EmailAlreadyExistsException
+
+        svc = EmailVerificationService(self.db)
+        try:
+            ok = await svc.verify_code(str(user_data.email), "register", email_code)
+        except CodeVerifyError as e:
+            raise BadRequestException(detail=str(e))
+        if not ok:
+            raise BadRequestException(detail="验证码错误或已过期")
+
+        # 创建用户（唯一冲突：并发注册同邮箱/用户名）
+        try:
+            user = await self.user_service.create_user(user_data)
+        except IntegrityError:
+            await self.db.rollback()
+            raise EmailAlreadyExistsException(email=str(user_data.email))
+        user.email_verified = True
+        await self.db.commit()
 
         # 生成令牌
         token = self._create_tokens(str(user.id))

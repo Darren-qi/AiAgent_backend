@@ -38,6 +38,7 @@ class EvalCase(BaseModel):
     task_id: str | None = None
     task: str | None = None  # run 模式任务原文
     turn: str = "all"  # all / last
+    run_file: str | None = None  # Task 18：replay 固定 JSONL 快照文件名（evals/snapshots/ 下），不指定=find_run_files 最新（旧行为）
     thresholds: dict[str, Any] = Field(default_factory=dict)
     expect: dict[str, Any] = Field(default_factory=dict)
     source: str | None = None

@@ -36,40 +36,6 @@ class Guard:
 
         return GuardResult(passed=True, warnings=warnings or None)
 
-    async def check_output(self, output: Any) -> GuardResult:
-        """
-        检查输出安全性
-
-        包括敏感信息泄露、恶意代码等检查。
-        """
-        if not isinstance(output, str):
-            output = str(output)
-
-        sensitive = self._check_sensitive_data(output)
-        if sensitive:
-            return GuardResult(
-                passed=True,
-                warnings=[f"输出包含可能的敏感数据: {sensitive}"],
-            )
-
-        return GuardResult(passed=True)
-
-    async def check_skill(
-        self, skill_name: str, params: dict[str, Any]
-    ) -> GuardResult:
-        """
-        检查 Skill 调用的安全性
-
-        验证参数是否在允许范围内。
-        """
-        if skill_name == "shell_exec":
-            if "command" in params:
-                return GuardResult(
-                    passed=False, error="禁止直接执行 shell 命令"
-                )
-
-        return GuardResult(passed=True)
-
     def _check_dangerous_commands(self, content: str) -> str | None:
         dangerous = ["rm -rf", "shutdown", "reboot", "mkfs", ":(){", "fork()"]
         content_lower = content.lower()
@@ -92,16 +58,4 @@ class Guard:
                 return True
         return False
 
-    def _check_sensitive_data(self, content: str) -> str | None:
-        import re
-        patterns = [
-            r"sk-[\w]{20,}",
-            r"api[_-]?key['\"]?\s*[:=]",
-            r"password['\"]?\s*[:=]",
-            r"\d{16,}",
-        ]
-        for pattern in patterns:
-            match = re.search(pattern, content, re.IGNORECASE)
-            if match:
-                return match.group()[:30]
-        return None
+

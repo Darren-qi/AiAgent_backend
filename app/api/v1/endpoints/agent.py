@@ -25,9 +25,43 @@ from app.core.exceptions import (
     UnauthorizedException,
 )
 from app.db.session import AsyncSessionLocal
-from app.models.experience import SessionModel
+from app.models.experience import SessionModel, TaskModel
 from app.security.input_guard import InputGuard
 from app.security.output_guard import OutputGuard
+
+
+async def _assert_session_owner(session_id: str, user: dict | None) -> None:
+    """会话归属校验（2026-12-10 登出泄漏修复）。
+
+    未登录 401；管理员放行；非本人或 sessions 无行（无法判定归属，
+    含只有消息没有 sessions 行的老会话）一律 404，不泄露会话存在性。
+    """
+    if user is None:
+        raise HTTPException(status_code=401, detail="请登录")
+    if user.get("role") == "admin":
+        return
+    async with AsyncSessionLocal() as db:
+        from sqlalchemy import select
+        r = await db.execute(
+            select(SessionModel).where(SessionModel.session_id == session_id))
+        row = r.scalar_one_or_none()
+    if row is None or row.user_id != user["id"]:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+
+async def _assert_task_owner(task_id: str, user: dict | None) -> None:
+    """任务归属校验（2026-12-10 登出泄漏修复）：tasks.user_id 直属，无行 404。"""
+    if user is None:
+        raise HTTPException(status_code=401, detail="请登录")
+    if user.get("role") == "admin":
+        return
+    async with AsyncSessionLocal() as db:
+        from sqlalchemy import select
+        r = await db.execute(
+            select(TaskModel).where(TaskModel.task_id == task_id))
+        row = r.scalar_one_or_none()
+    if row is None or row.user_id != user["id"]:
+        raise HTTPException(status_code=404, detail="任务不存在")
 
 router = APIRouter()
 
@@ -320,9 +354,15 @@ async def execute_task_stream(
                 try:
                     text = (data.get("summary") or "").strip()
                     suggestions = data.get("suggestions") or []
+                    sources = data.get("sources") or []
                     if text:
                         persist_state["text"] = text
-                        _schedule_persist(text, {"suggestions": suggestions} if suggestions else None)
+                        meta: dict[str, Any] = {}
+                        if suggestions:
+                            meta["suggestions"] = suggestions
+                        if sources:
+                            meta["sources"] = sources  # 网页检索来源 → 历史回放角标
+                        _schedule_persist(text, meta or None)
                 except Exception:  # noqa: BLE001 - 捕获失败不影响推送
                     pass
             elif step_type == "complete":
@@ -525,6 +565,7 @@ async def execute_task_stream(
 @router.get("/status/{task_id}")
 async def get_task_status(task_id: str, user: OptionalCurrentUser = None) -> dict[str, Any]:
     """获取任务状态"""
+    await _assert_task_owner(task_id, user)
     return {
         "task_id": task_id,
         "status": task_manager.get_status(task_id),
@@ -542,8 +583,9 @@ async def debug_tasks() -> dict[str, Any]:
 
 
 @router.get("/ping/{task_id}")
-async def ping_task(task_id: str) -> dict[str, Any]:
+async def ping_task(task_id: str, user: OptionalCurrentUser = None) -> dict[str, Any]:
     """诊断路由：确认 abort 请求是否到达"""
+    await _assert_task_owner(task_id, user)
     logger.warning(f"[PING] 收到 ping 请求: {task_id}")
     return {"task_id": task_id, "running_tasks": list(running_tasks.keys())}
 
@@ -551,6 +593,7 @@ async def ping_task(task_id: str) -> dict[str, Any]:
 @router.post("/abort/{task_id}")
 async def abort_task(task_id: str, user: OptionalCurrentUser = None) -> dict[str, Any]:
     """中止任务"""
+    await _assert_task_owner(task_id, user)
     from app.agent.cancel_signal import cancel_signal
 
     logger.info(f"[ABORT] 收到 abort 请求: {task_id}")
@@ -821,6 +864,10 @@ async def _load_db_messages(db, session_id: str) -> tuple[list, list]:
                          "collapsed": False}
                 if suggestions:
                     step0["suggestions"] = suggestions
+                # 网页检索来源：历史回放把 [n] 角标渲染成可点击链接
+                srcs = meta.get("sources") or []
+                if srcs:
+                    step0["sources"] = srcs
                 messages.append({
                     "type": "thinking",
                     "content": "",
@@ -842,6 +889,8 @@ async def get_session(
     且早退分支不得丢弃已算出的 file_tree/task_path
     （2026-11-10 生产 bug：刷新后点历史会话，对话与任务目录全空）。
     """
+    # 归属校验放 try 外：函数内多处裸 except Exception，放进去会被吞成假 200
+    await _assert_session_owner(session_id, user)
     file_tree = []
     task_path = None
     title = ""
@@ -1000,7 +1049,12 @@ async def delete_session_by_query(
     task_id: str = Query(..., description="任务ID"),
     user: OptionalCurrentUser = None,
 ) -> dict:
-    """删除会话 - 前端兼容"""
+    """删除会话 - 前端兼容
+
+    参数名沿用 task_id，实际值为 session_id（cleanup_session 按
+    sessions.session_id 删除，2026-12-10 已核实）。
+    """
+    await _assert_session_owner(task_id, user)
     if task_id in sessions_store:
         del sessions_store[task_id]
     if task_id in session_task_paths:
@@ -1080,23 +1134,90 @@ def _safe_file(file_path: str):
     return p
 
 
+def _docx_text(raw: bytes) -> str | None:
+    """从 .docx（zip+OOXML）里抽出正文纯文本；解析失败返回 None。
+
+    生产沙箱没装 python-docx（2026-12-13 exit_1 实测），这里用标准库
+    zipfile + ElementTree 抽 word/document.xml 的 w:t，零依赖。
+    """
+    import io
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            xml = zf.read("word/document.xml")
+        root = ET.fromstring(xml)
+    except Exception:  # noqa: BLE001 - 非 docx/损坏包 → 走二进制兜底
+        return None
+    w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    lines: list[str] = []
+    for para in root.iter(w + "p"):
+        lines.append("".join(t.text or "" for t in para.iter(w + "t")))
+    return "\n".join(lines)
+
+
 @router.get("/read-file/")
-async def read_file(file_path: str):
-    """读任务目录内文件内容（供右侧预览）。"""
+async def read_file(file_path: str, format: str = "text", user: OptionalCurrentUser = None):
+    """读任务目录内文件内容（供右侧预览）。
+
+    二进制文件（docx/xlsx/图片/zip…）不能按 utf-8 硬解——2026-12-13 生产
+    实测 docx 被 errors="replace" 解成 2334 字符乱码，前端预览全是替换符。
+    两种读法：
+    - format=text（默认）：文本直接回 content；docx 抽正文纯文本；
+      其余二进制回 binary:true（前端引导下载）。
+    - format=b64：原样回 base64 字节，供前端 docx-preview 等组件真实渲染。
+      仅二进制文件有效（文本文件走 text 即可），5MB 上限防大文件拖垮 JSON。
+    """
+    if user is None:
+        raise HTTPException(status_code=401, detail="请登录")
     p = _safe_file(file_path)
     if not p.exists():
         raise NotFoundException(resource="文件")
     if p.is_dir():
         raise BadRequestException(detail="是目录，不是文件")
-    content = p.read_text(encoding="utf-8", errors="replace")
+    raw = p.read_bytes()
+    is_binary = b"\x00" in raw[:8192]
+    content: str | None = None
+    # PDF：2026-12-14 生产实测「新闻整理.pdf」前 8KB 无 NUL 且能 utf-8 解码，
+    # 被当纯文本回了 PDF 源码（前端渲染成乱码）。按魔数/后缀一律判二进制。
+    if raw[:5] == b"%PDF-" or p.suffix.lower() == ".pdf":
+        is_binary = True
+    if not is_binary:
+        try:
+            content = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            is_binary = True
+    if format == "b64":
+        if not is_binary:
+            raise BadRequestException(detail="文本文件无需 base64 读取")
+        if len(raw) > 5 * 1024 * 1024:
+            raise BadRequestException(detail="文件超过 5MB，请下载后查看")
+        import base64
+        return {"code": 0, "message": "ok",
+                "data": {"path": file_path, "binary": True,
+                         "name": p.name, "size": len(raw),
+                         "base64": base64.b64encode(raw).decode("ascii")}}
+    if is_binary:
+        if p.suffix.lower() == ".docx":
+            text = _docx_text(raw)
+            if text is not None:
+                return {"code": 0, "message": "ok",
+                        "data": {"path": file_path, "content": text[:200000],
+                                 "extracted": "docx",
+                                 "truncated": len(text) > 200000}}
+        return {"code": 0, "message": "ok",
+                "data": {"path": file_path, "binary": True,
+                         "name": p.name, "size": len(raw)}}
     return {"code": 0, "message": "ok",
             "data": {"path": file_path, "content": content[:200000],
                      "truncated": len(content) > 200000}}
 
 
 @router.get("/get-files/")
-async def get_files(session_id: str):
+async def get_files(session_id: str, user: OptionalCurrentUser = None):
     """某会话产出的文件列表（重开会话时恢复文件结构）。"""
+    await _assert_session_owner(session_id, user)
     from pathlib import Path
 
     from sqlalchemy import select
@@ -1112,7 +1233,9 @@ async def get_files(session_id: str):
 
 
 @router.get("/download-file/")
-async def download_file(file_path: str):
+async def download_file(file_path: str, user: OptionalCurrentUser = None):
+    if user is None:
+        raise HTTPException(status_code=401, detail="请登录")
     from fastapi.responses import FileResponse
     p = _safe_file(file_path)
     if not p.is_file():
@@ -1121,8 +1244,10 @@ async def download_file(file_path: str):
 
 
 @router.get("/download-dir/")
-async def download_dir(dir: str):
+async def download_dir(dir: str, user: OptionalCurrentUser = None):
     """打包整个任务目录为 zip 下载。"""
+    if user is None:
+        raise HTTPException(status_code=401, detail="请登录")
     import io
     import zipfile
 

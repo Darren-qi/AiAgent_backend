@@ -5,8 +5,8 @@
 - DB execution_nodes / tasks / action_journal（由 collector 转为轻量 dict 或 ORM）
 - session_contexts.context_usage（cost 回退）
 
-循环/冗余指标离线复刻运行时 LoopDetector 的 exact-loop 语义
-（app/agent/state.py，连续同指纹 ≥3 才算迹象，阈值留裕度）。
+循环/冗余指标与运行时 LoopDetector（app/agent/state.py）同源对齐：
+exact-loop 语义一致（连续同指纹 ≥3 才算迹象），指标侧阈值留裕度。
 """
 
 from __future__ import annotations

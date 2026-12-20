@@ -9,13 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from app.agent.execution_state import ExecutionStateManager, TodoStatus
-from app.agent.graphs.dynamic_subgraph import DynamicSubgraph
-from app.agent.graphs.nodes.executor import Executor
 from app.agent.graphs.nodes.guard import Guard
 from app.agent.graphs.nodes.integrator import Integrator
 from app.agent.graphs.nodes.intent_detector import IntentDetector
 from app.agent.graphs.nodes.planner import Planner
-from app.agent.graphs.nodes.replanner import Replanner
 from app.agent.graphs.supervisor_graph import SupervisorGraph
 from app.agent.state import (
     ExecutionContext,
@@ -200,6 +197,24 @@ def _read_files_snapshot(paths, task_path: str | None, cap: int = 3500) -> str:
         return ""
 
 
+def _tool_target_key(action: str, params: Any) -> tuple:
+    """同目标 key（Task 17，2026-12-20）：结构化字段读取，非语义判断。
+
+    渐进式空转（同 path 反复重写、params 略变）绕过 duplicate_call 的
+    全等比对与 LoopDetector 的 plan/result 措辞比对——用 path/files 目标
+    字段做连击计数补位。files 批量取排序后的 path 元组（与调用顺序无关）。
+    """
+    if not isinstance(params, dict):
+        return (action, str(params))
+    files = params.get("files")
+    if isinstance(files, list) and files:
+        paths = tuple(sorted(str(f.get("path", "")) for f in files if isinstance(f, dict)))
+        return (action, "files", paths)
+    if "path" in params:
+        return (action, params.get("path"))
+    return (action, json.dumps(params, sort_keys=True, default=str))
+
+
 def _norm_rel(p: str) -> str:
     """把模型给的 path 规范化为任务目录内的相对路径。
 
@@ -292,6 +307,95 @@ def _check_promised_files(
     return missing
 
 
+#写类动作（与轮次预算"实质进展"白名单同口径，main_graph 1868 附近）
+_FAST_OBSERVE_WRITE_ACTIONS = (
+    "code_generator", "add_files_to_project", "improve_file",
+)
+
+
+def _fast_observe(
+    action: str,
+    params: dict[str, Any] | None,
+    execution_result: dict[str, Any],
+    declared_files: list[str] | None,
+    base_dir: Path | None,
+) -> dict[str, Any] | None:
+    """observe 快路径（阶段三 2026-12-09，生产 57 步取证：46/57 步是 LLM 调用，
+    observe 每轮一次）：写类动作成功、输出小、承诺产出可确定性判定时，直接
+    结构化直填观察结果，省一次 LLM observe 调用。
+
+    判定与主闸 _check_promised_files 同源（计划 target_files + params.path/
+    output_path + 落盘清单）：全在磁盘=已完成；有缺失=未完成——主闸随后用
+    同一份缺失清单覆盖 reason/suggestion，两者口径一致。
+
+    返回 None = 判不了，调用方走 LLM observe 兜底：
+    - 读类/list/search/general_response：完成与否要语义判断，且其"文件:"行
+      要喂给主闸做承诺文件登记（用户 2026-11-09 规则），不能省；
+    - 输出超阈值：结果太大，直填会丢掉需要读内容才能做的判断；
+    - 没有任何产出声明：无从做磁盘判定。
+    """
+    from app.core.config import get_settings
+
+    if not execution_result.get("success", False):
+        return None
+    # 读被系统跳过（read_after_write/duplicate_read；2026-12-10 task130 取证：
+    # 9 轮里 4 轮"发起读→执行层跳过→LLM 观察把跳过编成未完成→下一轮再读"
+    # 整轮空转）：跳过=内容获取目标已由系统接管（反馈自带 content 回注），
+    # 确定性判本步达成，不让观察再驱动重试读；承诺产出是否齐全仍由调用方
+    # 主闸 _check_promised_files 按缺件清单兜底改判。
+    _sk = execution_result.get("data")
+    if isinstance(_sk, dict) and _sk.get("skipped"):
+        return {
+            "completed": True,
+            "reason": (
+                f"读取已被系统跳过（{_sk.get('skipped')}），文件内容已随执行结果"
+                "给出（见 data.content），本步无需重复读（确定性判定，未走 LLM 观察）"
+            ),
+            "suggestion": "直接按缺件清单动手 write/edit，禁止重试读取",
+            "success": True,
+            "files_mentioned": [],
+        }
+    # 只接管写类动作；move/delete 的 params.path 指向已移走/删掉的文件，
+    # 走磁盘存在性会把成功操作误判成"承诺产出缺失"，留给 LLM 观察
+    if action == "file_operations":
+        if (params or {}).get("operation") not in ("write", "create", "edit"):
+            return None
+    elif action not in _FAST_OBSERVE_WRITE_ACTIONS:
+        return None
+    data = execution_result.get("data")
+    if len(str(data or "")) > get_settings().observe_fast_max_chars:
+        return None
+    declared = [str(f).strip() for f in (declared_files or []) if str(f).strip()]
+    has_declared = bool(declared)
+    for key in ("path", "output_path"):
+        v = (params or {}).get(key)
+        if isinstance(v, str) and v.strip():
+            has_declared = True
+    if isinstance(data, dict) and (data.get("written_files") or data.get("path")):
+        has_declared = True
+    if not has_declared:
+        return None
+    missing = _check_promised_files(declared_files, params, execution_result, base_dir)
+    if missing:
+        return {
+            "completed": False,
+            "reason": (
+                f"本步操作成功，但承诺产出文件尚未创建: "
+                f"{', '.join(missing)}（确定性检查，未走 LLM 观察）"
+            ),
+            "suggestion": "生成缺失文件后重试",
+            "success": False,
+            "files_mentioned": [],
+        }
+    return {
+        "completed": True,
+        "reason": "工具执行成功，承诺产出已全部落盘（确定性检查，未走 LLM 观察）",
+        "suggestion": "继续",
+        "success": True,
+        "files_mentioned": [],
+    }
+
+
 class AgentState:
     """Agent 状态"""
     def __init__(
@@ -364,10 +468,8 @@ class AgentGraph:
     def __init__(self):
         self._intent_detector = IntentDetector()
         self._planner = Planner()
-        self._executor = Executor()
         self._integrator = Integrator()
         self._guard = Guard()
-        self._dynamic_subgraph = DynamicSubgraph()
         # ContextManager（app/agent/context）：每 turn 在 execute() 内新建，
         # step 钩子在 _execute_todo_with_loop 内调用；失败一律降级不阻塞主流程
         self._ctx_mgr = None
@@ -379,7 +481,6 @@ class AgentGraph:
         self._billed_base_out = 0
         self._billed_base_cost = 0.0
         self._supervisor = SupervisorGraph()
-        self._replanner = Replanner()
         self._loop_detector = default_loop_detector
         self._db_session = None  # 数据库会话
         self._session_id = None  # 当前会话ID
@@ -871,6 +972,7 @@ class AgentGraph:
                 if self._state_manager is None:
                     self._ensure_state_manager(session_id, task_id or session_id, task)
 
+            todos: list[dict[str, Any]] = []  # 恢复分支不重新生成（Pyright：防 unbound）
             if restored and self._state_manager.todos:
                 # 恢复执行：发送恢复状态给前端
                 #（context._todos 同步断点待办：终稿总结/前端同步依赖它，
@@ -913,6 +1015,35 @@ class AgentGraph:
                     if on_step:
                         on_step("todos", {"todos": todos})
 
+            # 6.0 简单问答直答（2026-12-11 用户需求）：规划 LLM 初判 [CHAT]
+            #（纯文字问答：不调工具、不生成文件）且任务文本未点名任何文件时，
+            # 一次 LLM 调用直接作答——不走 Thought-Planning-执行循环、不拆步骤、
+            # 不生成文件、不过 Supervisor/完成总结（那些是任务型流程才需要的）。
+            # 路由依据 [CHAT] 初判（LLM 通用判断）而非关键词/意图枚举（用户铁律）；
+            # 直答失败（如 LLM 报错）则降级走统一执行引擎，不中断任务
+            if (
+                not restored
+                and todos
+                and len(todos) == 1
+                and isinstance(todos[0], dict)
+                and todos[0].get("chat")
+                and not _seed_files_from_task_text(str(state.task or ""))
+            ):
+                _answer = None
+                try:
+                    _answer = await self._planner.direct_answer(
+                        task=state.task,
+                        history_note=str(
+                            (state.context or {}).get("history_note") or ""),
+                    )
+                except Exception as _dae:
+                    logger.warning(f"[AgentGraph] 直答失败，降级统一执行: {_dae}")
+                if _answer:
+                    if self._check_cancelled():
+                        return self._format_cancelled_result(state)
+                    return await self._finish_direct_answer(
+                        state, exec_context, on_step, task_id, todos, _answer)
+
             # 6. 统一执行引擎
             state = await self._execute_unified(state, exec_context, on_step)
 
@@ -942,22 +1073,54 @@ class AgentGraph:
             state = await self._integrate_results(state)
 
             # 9. 生成完成总结
+            _summary_payload: dict | None = None
             todos = state.context.get("_todos", [])
             if todos and state.results:
                 summary_result = await self._integrator.generate_completion_summary(
                     task=state.task,
                     todos=todos,
-                    results=state.results
+                    results=state.results,
+                    sources=(state.context or {}).get("_web_sources") or [],
                 )
+                _summary_payload = summary_result
+                # 综述是给用户的最终交付：覆盖整合阶段的中间态 final，
+                # 否则 execute().result 会拿到 integrate 的原始结果（content=None
+                # 时 str 成 "None"），前端 assistant 消息丢失综述
+                _sum_text = str(summary_result.get("summary", "") or "")
+                if summary_result.get("success") is not False and len(_sum_text) >= 200:
+                    state.messages = [
+                        m for m in state.messages if m.get("type") != "final"
+                    ]
+                    state.messages.append({
+                        "type": "final",
+                        "content": _sum_text,
+                        "metadata": {"intent": state.intent, "routing": "unified"},
+                    })
                 if on_step:
                     on_step("final_summary", {
                         "summary": summary_result.get("summary", ""),
                         "suggestions": summary_result.get("suggestions", []),
-                        "success": summary_result.get("success", True)
+                        "success": summary_result.get("success", True),
+                        # 网页检索来源：前端据此把 [n] 角标渲染成可点击链接
+                        "sources": summary_result.get("sources", []),
                     })
 
             # 有待办失败/错误残留：发 error 不发 complete，禁止假完成
             # （轮次上限截断除外——那是待继续执行的半成品，保持原 complete 语义）
+            # 带缺口交付降级：综述已实质生成（缺口已在观察 reason 与综述正文
+            # 中如实说明）时不报错——2026-12-12 e2e：东材科技查不到→5轮观察
+            # 如实判缺→综述含缺口说明，仍被判失败 result=None、前端弹"执行出错"
+            if state.error and not state.context.get("_rounds_capped"):
+                _fs = _summary_payload or {}
+                _fs_text = str(_fs.get("summary", ""))
+                if _fs.get("success") is not False and len(_fs_text) >= 200:
+                    logger.warning(
+                        f"[Agent] 待办有缺口({state.error})但综述已交付，"
+                        f"降级为带缺口完成"
+                    )
+                    state.context["_gap_note"] = state.error
+                    state.error = None
+
             if state.error and not state.context.get("_rounds_capped"):
                 logger.warning(f"[Agent] 任务以失败收尾: {state.error}")
                 # 断点保留（2026-11-14 TC-S16-03）：失败收尾也把未完成待办与
@@ -974,8 +1137,14 @@ class AgentGraph:
                     on_step("error", {"message": state.error})
                 return self._format_error(state.error, state)
 
+            # B3-P0 经验库接线：任务成功收尾幂等落 1 条经验（同 task/同摘要
+            # 不重复写；轮次上限截断=半成品不落）。失败仅告警绝不阻塞收尾，
+            # 且必须在 complete 事件之前（前端收到即断开，后置 await 会被打断）。
+            if not state.context.get("_rounds_capped"):
+                await self._record_task_experience(state)
+
             # 先清断点+落任务状态，再发 complete（2026-11-14 TC-S16-03 e2e 实测：
-            # 前端收到 complete 立即断开 → 本任务被 cancel，后置 await 被打断，
+            # 前端收到 complete 立即断开 → 本任务被 cancel，后置 await 会被打断，
             # 断点清不掉且任务被误标"任务被取消"；同 agent.py「先落库再通知前端」）
             # 轮次上限截断时保留状态,供继续执行
             if self._state_manager and session_id and not state.context.get("_rounds_capped"):
@@ -984,6 +1153,11 @@ class AgentGraph:
                 task_manager.complete_task(task_id)
 
             if on_step:
+                # 收尾全量推一次文件树：sandbox 跑脚本落盘的产物（如 docx）
+                # 不走 file_operations，中途永不推 project_tree，前端文件结构
+                # 停在最后一次写操作（2026-12-13 生产：docx 在磁盘但界面看不到）。
+                # complete 会让前端断开，必须推在它前面。
+                self._push_final_project_tree(state, exec_context, on_step)
                 final_message = None
                 for msg in reversed(state.messages):
                     if msg.get("type") == "final":
@@ -1334,7 +1508,11 @@ class AgentGraph:
                     _miss = _check_promised_files(files, None, None, _base_final)
                 return _miss
 
-            if _promised and _base_final:
+            # 问答/检索类任务（deliverable=answer）不承诺文件：planner 曾写下的
+            # target_files/占位补齐必须豁免——否则待办失败后兜底循环强制写
+            # .md（2026-12-12 取证：8 轮 file planning + 兜底占位文件）
+            _deliv = (state.context.get("intent_details") or {}).get("deliverable")
+            if _promised and _base_final and _deliv != "answer":
                 _final_missing = _check_promised_files(_promised, None, None, _base_final)
                 if _final_missing:
                     logger.warning("[AgentGraph] 承诺文件缺失，自动补齐: %s", _final_missing)
@@ -1440,8 +1618,21 @@ class AgentGraph:
         last_execution_result = None
         # 追踪工具调用历史，防止相同调用重复3次以上
         tool_call_history = []
+        # 死循环检测历史按待办隔离：context_obj 跨待办共享，不清会把
+        # 别的待办的计划/结果算进本待办的精确循环/无进展判定（跨待办误判）
+        context_obj.plan_history.clear()
+        context_obj.result_history.clear()
+        _search_history: list[str] = []  # 本待办历史检索标题（观察判覆盖用，防"只看本轮"误判未完成）
         max_same_call = 3
-        exit_reason = None  # 循环退出原因：None=轮次预算耗尽 / duplicate_call=重复中断
+        # 咨询类任务拦截写文件的次数（防死循环：模型收到 correction 后仍
+        # 反复规划写文件 → 不停弹执行错误，2026-12-12 任务141 持仓分析）
+        _file_block_count = 0
+        # 同目标连击计数（Task 17，2026-12-20）：渐进式空转补位信号。
+        # 每轮 plan 后与上轮同目标则 +1，传给下一轮 planner（≥3 注入停滞提示）
+        _same_target_streak = 0
+        _last_target_key = None
+        exit_reason = None  # 循环退出原因：None=轮次预算耗尽 / duplicate_call=重复中断 / loop_detector=死循环保护
+        loop_fallback = None  # LoopDetector 触发时的兜底动作（return_last_result 等）
         # 轮次预算：默认5轮；缺失清单每缩短一次（实质进展）追加2轮、上限16。
         # 否则"一个待办多个文件、每轮只落盘1个"会被固定5轮掐死
         # （2026-11-09 生产 task23：6文件待办写到第5轮、还差2个文件被判失败；
@@ -1546,12 +1737,20 @@ class AgentGraph:
             # 末轮强制交付（2026-11-13 生产 todo1 取证：5 轮全在 read/list 翻文件、
             # 从未进入产出，轮次耗尽即 FAILED 且无降级 → 在最后一轮强制收敛）
             if loop_idx + 1 >= _round_budget:
-                thought_context += (
-                    "\n\n【最后一轮 · 强制交付】这是本待办的最后一轮预算。"
-                    "禁止再收集信息（不要再 search/read/list）；必须基于已有信息"
-                    "立即产出交付物（写文件或给出最终答复）。产出不完美也必须交付；"
-                    "本轮结束仍未产出，本待办将判定失败。"
-                )
+                _d_last = (state.context.get("intent_details") or {}).get("deliverable")
+                if _d_last == "answer":
+                    thought_context += (
+                        "\n\n【最后一轮 · 直接作答】这是本待办的最后一轮预算。"
+                        "本任务是问答/检索类，产出=对话里的回答，**禁止写任何文件**；"
+                        "基于已有检索结果直接组织最终回答，不要再 search/read。"
+                    )
+                else:
+                    thought_context += (
+                        "\n\n【最后一轮 · 强制交付】这是本待办的最后一轮预算。"
+                        "禁止再收集信息（不要再 search/read/list）；必须基于已有信息"
+                        "立即产出交付物（写文件或给出最终答复）。产出不完美也必须交付；"
+                        "本轮结束仍未产出，本待办将判定失败。"
+                    )
 
             # ContextManager step 前钩子：召回(JIT) → 按预算重建本 step 上下文。
             # 拼在既有 notes 之后（budget hint/目录/失败信息保持原位不动）。
@@ -1608,11 +1807,30 @@ class AgentGraph:
                 except Exception as _ce:
                     logger.warning("[CtxMgr] on_step_start 失败（不阻塞）: %s", _ce)
 
-            thought = await self._planner.think(state.task, todo_item.to_dict() if hasattr(todo_item, "to_dict") else todo, thought_context)
+            # === Plan 阶段（阶段二 2026-12-09：思考与规划合并为一次 LLM 调用）===
+            # 原 think→plan 两次调用共享同一份上下文、think 全文还被 plan 再读
+            # 一遍（生产 57 步任务取证：45 次 LLM 调用 think/plan 各 16 次）。
+            # thought_context 已含 _dir_note/_dir_files_note 追加段，无需再拼。
+            plan_result = await self._planner.plan_action_with_feedback(
+                task=state.task,
+                todo=todo_item.to_dict() if hasattr(todo_item, "to_dict") else todo,
+                thought_context=thought_context,
+                last_error=last_error,
+                last_result=last_execution_result,
+                last_action=_prev_action,
+                last_error_code=last_error_code,
+                stale_rounds=_same_target_streak,
+            )
 
             # 检查取消（LLM 调用后）
             if self._check_cancelled():
                 return {"success": False, "summary": "用户取消执行", "cancelled": True}
+
+            thought = (
+                plan_result.pop("thought", None)
+                or plan_result.get("reason")
+                or "（本轮未输出思考，按计划执行）"
+            )
 
             # 更新 scratchpad
             if self._state_manager:
@@ -1629,24 +1847,17 @@ class AgentGraph:
                 meta_data={"loop_index": loop_idx, "has_error_context": last_error is not None}
             )
 
-            logger.info("[Loop] think done (%s chars), planning", len(thought or ""))
-            # === Plan 阶段 ===
-            plan_result = await self._planner.plan_action_with_feedback(
-                task=state.task,
-                todo=todo_item.to_dict() if hasattr(todo_item, "to_dict") else todo,
-                thought=(thought or "") + _dir_note + _dir_files_note,
-                last_error=last_error,
-                last_result=last_execution_result,
-                last_action=_prev_action,
-                last_error_code=last_error_code,
-            )
-
-            # 检查取消（LLM 调用后）
-            if self._check_cancelled():
-                return {"success": False, "summary": "用户取消执行", "cancelled": True}
+            logger.info(f"[Loop] think done ({len(thought or '')} chars, merged), planning")
 
             action = plan_result.get("action", "general_response")
             params = plan_result.get("params", {})
+            # 同目标连击：与上一轮比目标 key（path/files/全 params fallback）
+            _tk = _tool_target_key(action, params)
+            if _tk == _last_target_key:
+                _same_target_streak += 1
+            else:
+                _same_target_streak = 0
+                _last_target_key = _tk
             reason = plan_result.get("reason", "")
             _prev_action = action
 
@@ -1663,9 +1874,10 @@ class AgentGraph:
                     params = params.copy()
                     params["task_path"] = context_obj.task_path
 
-            # 更新 todo_item 的 action 和 params
+            # 更新 todo_item 的 action（不回写 params：action 参数写回会
+            # 污染待办静态参数，下轮 merged={todo_params, params} 把上一轮
+            # 文件参数泄进 search 调用——2026-12-12 ToolGuard 连续告警取证）
             todo_item.action = action
-            todo_item.params = params
 
             planning_content = (
                 f"动作: {action}\n"
@@ -1696,6 +1908,47 @@ class AgentGraph:
                 meta_data={"reason": reason, "loop_index": loop_idx}
             )
 
+            # === 联网咨询禁文件产出（2026-12-12 用户：咨询类意图直接在对话
+            # 里回答，不要默认生成 .md）：intent_detector 判 deliverable=answer
+            # （用户没点名要文件）时，写文件族计划直接拦截走 correction，
+            # 模型改为基于已检索信息作答 ===
+            _deliverable = (state.context.get("intent_details") or {}).get("deliverable")
+            if _deliverable == "answer" and action in (
+                "file_operations", "code_generator",
+                "add_files_to_project", "improve_file",
+            ):
+                _file_block_count += 1
+                logger.info(
+                    "[AgentGraph] 咨询类任务拦截写文件计划 todo=%s action=%s 第%d次",
+                    todo_id, action, _file_block_count)
+                if _file_block_count >= 3:
+                    # 第 3 次：模型仍执意写文件——强制按已跳过文件产出
+                    # 完成本待办，直接进总结（循环必有出口）
+                    last_error = None
+                    last_error_code = None
+                    last_execution_result = (
+                        "已跳过文件产出（本任务产出是回答本身），"
+                        "基于已有检索结果直接完成。"
+                    )
+                    exit_reason = "file_blocked"
+                    break
+                # 天然跳过（问答/检索类任务的执行空间里就没有文件写入）：
+                # 不报错、不打回，直接给引导 observation 让模型继续作答——
+                # 打回式 correction 会诱发"不改道死循环刷屏报错"（任务141）
+                last_error = None
+                last_error_code = None
+                last_execution_result = (
+                    "本任务是问答/检索类，产出是回答，"
+                    "已跳过文件写入。请继续完成分析并直接作答。"
+                )
+                if on_step:
+                    on_step("observation", {
+                        "status": "skipped",
+                        "content": last_execution_result,
+                        "todo_id": todo_id,
+                    })
+                continue
+
             # === 坏计划拦截前移（阶段一，快改1）：params_invalid 为真不进执行，
             # 直接生成结构化 last_error 走 correction——省一次必败的执行往返
             _intercept = build_plan_interception(plan_result)
@@ -1725,12 +1978,35 @@ class AgentGraph:
                 break
             tool_call_history.append(call_key)
 
+            # === 死循环检测（A1 接线）：精确循环/振荡/无进展 ===
+            # 检测在记录之前（detect 内部 match_count+1 含当前计划）；
+            # 历史按待办隔离（见函数头 clear），中断只 break 本待办循环
+            _plan = [{"action": action, "params": params}]
+            _loop_obs = self._loop_detector.detect(context_obj, _plan)
+            if _loop_obs.should_terminate:
+                last_error = _loop_obs.termination_reason or "检测到死循环"
+                loop_fallback = _loop_obs.fallback_action
+                logger.warning(
+                    "[AgentGraph] LoopDetector 中断待办 %s: %s (fallback=%s)",
+                    todo_id, last_error, loop_fallback)
+                if on_step:
+                    on_step("error", {"content": last_error, "todo_id": todo_id})
+                exit_reason = "loop_detector"
+                break
+            context_obj.record_plan(_plan)
+
             # === NextMoves 阶段 ===
             if on_step:
                 on_step("next_moves", {"action": action, "params": params, "todo_id": todo_id})
 
-            # 合并 params
-            merged_params = {**todo_params, **params}
+            # 合并 params：只有 general_response 用待办声明参数（fallback
+            # 的 input）；其他动作一律只用本轮 planning params——待办 params
+            # 曾被执行参数污染（1797 写回），全量合并会把上一轮的
+            # path/content/operation 泄漏进 search 等无关调用
+            if action == "general_response" and todo_params:
+                merged_params = {**todo_params, **params}
+            else:
+                merged_params = dict(params)
             if context_obj.task_path:
                 merged_params["task_path"] = context_obj.task_path
             # 传递 session_id 让 file_operations 能正确处理会话限制
@@ -1749,6 +2025,22 @@ class AgentGraph:
             if self._check_cancelled():
                 return {"success": False, "summary": "用户取消执行", "cancelled": True}
 
+            # 网页检索来源收集（2026-12-11）：source=web 的 search 结果带真实
+            # URL，收进 context 供 final_summary 角标展示（上限 10 条按 URL 去重）
+            if action == "search" and execution_result.get("success"):
+                _sd = execution_result.get("data")
+                if isinstance(_sd, dict) and _sd.get("source") == "web":
+                    _ws = state.context.setdefault("_web_sources", [])
+                    for _r in (_sd.get("results") or []):
+                        _u = str(_r.get("url") or "").strip()
+                        if _u and _u.startswith(("http://", "https://")) \
+                                and not any(s.get("url") == _u for s in _ws):
+                            _ws.append({
+                                "title": str(_r.get("title") or _u)[:80],
+                                "url": _u,
+                            })
+                    del _ws[10:]
+
             last_execution_result = str(execution_result.get("data", ""))[:200]
             last_error = execution_result.get("error") or (
                 None if execution_result.get("success", False) else "执行失败"
@@ -1757,6 +2049,18 @@ class AgentGraph:
             last_error_code = (
                 execution_result.get("error_code") if last_error else None
             )
+
+            # 无进展检测素材：成功记 data；失败把 error 折进 data——
+            # 归一函数只读 data 字段，失败 data 为空会全归一成 "null" 互撞，
+            # 把"3 次不同失败"误判成"结果完全相同"
+            if execution_result.get("success"):
+                context_obj.record_result(dict(execution_result))
+            else:
+                context_obj.record_result({"data": {
+                    "failed": True,
+                    "error": str(last_error or "")[:300],
+                    "code": last_error_code,
+                }})
 
             # ContextManager Observation 后钩子：登记观察 → 更新预算 →
             # 预算超限才做 step 级 masking（全量压缩只在 turn 后）。
@@ -1811,15 +2115,56 @@ class AgentGraph:
                 }
             )
 
-            # === Observation 阶段 ===
+            # === Observation 阶段（阶段三 2026-12-09：写类动作成功且输出小的
+            # 轮次确定性直填 _fast_observe，省一次 LLM observe；读类/超长/判
+            # 不了走原 LLM observe 兜底） ===
             # 任务目录现有文件清单（磁盘真相）在本轮循环开始时已构建（_dir_files_note），
             # 观察与思考/计划端共用同一份清单（此前只注入观察端，思考端凭待办文字猜路径
             # 反复按裸名 read 失败）
-            observation_result = await self._planner.observe(
-                state.task, todo_item.to_dict() if hasattr(todo_item, "to_dict") else todo,
-                action, merged_params, execution_result,
-                extra_context=f"【思考】\n{thought or ''}\n\n【计划】\n{planning_content}" + _dir_note + _dir_files_note,
-            )
+            # 承诺文件磁盘判定基座：快路径与主闸 _missing 共用同一份（原在
+            # observe 之后计算，现前置——快路径先判、主闸复用）
+            _tp = None
+            try:
+                from app.agent.skills.file_operations.skill import get_tasks_dir as _gtd
+                _tp = context_obj.task_path or merged_params.get("task_path")
+                _base = (_gtd() / _tp) if _tp else None
+            except Exception:
+                _base = None
+
+            observation_result = None
+            if execution_result.get("success", False):
+                observation_result = _fast_observe(
+                    action, merged_params, execution_result,
+                    plan_result.get("target_files") or [], _base,
+                )
+                if observation_result is not None:
+                    logger.info(
+                        "[AgentGraph] observe 快路径直填 todo=%s action=%s completed=%s",
+                        todo_id, action, observation_result.get("completed"))
+            if observation_result is None:
+                # 收集本待办累计检索标题（观察只看本轮结果会把"历史已覆盖"
+                # 误判成未完成——2026-12-12 生产取证：4轮已查齐5只仍判未完成）
+                if action == "search" and isinstance(execution_result, dict) and execution_result.get("success"):
+                    for _it in ((execution_result.get("data") or {}).get("results") or [])[:12]:
+                        if not isinstance(_it, dict):
+                            continue
+                        _t = str(_it.get("title", "")).strip()
+                        _sn = str(_it.get("snippet", "")).strip().replace("\n", " ")[:90]
+                        _line = f"{_t}｜{_sn}" if _sn else _t
+                        if _t and _line not in _search_history:
+                            _search_history.append(_line)
+                _extra_ctx = ""
+                if _search_history:
+                    _extra_ctx += (
+                        "\n\n【本待办历史检索累计（判定覆盖必须合并本轮与历史，"
+                        "历史已覆盖的实体不要再判为缺失）】\n"
+                        + "\n".join(f"- {t}" for t in _search_history[:30])
+                    )
+                observation_result = await self._planner.observe(
+                    state.task, todo_item.to_dict() if hasattr(todo_item, "to_dict") else todo,
+                    action, merged_params, execution_result,
+                    extra_context=f"【思考】\n{thought or ''}\n\n【计划】\n{planning_content}" + _dir_note + _dir_files_note + _extra_ctx,
+                )
             for _mf in (observation_result.get("files_mentioned") or []):
                 _ms = str(_mf).strip()
                 if _ms:
@@ -1832,13 +2177,6 @@ class AgentGraph:
                 return {"success": False, "summary": "用户取消执行", "cancelled": True}
 
             # === 提到的文件必须真实存在（用户规则：文件未生成=代码逻辑有问题，禁止完成） ===
-            _tp = None
-            try:
-                from app.agent.skills.file_operations.skill import get_tasks_dir as _gtd
-                _tp = context_obj.task_path or merged_params.get("task_path")
-                _base = (_gtd() / _tp) if _tp else None
-            except Exception:
-                _base = None
             _missing = _check_promised_files(
                 list(observation_result.get("files_mentioned") or [])
                 + list(plan_result.get("target_files") or []),
@@ -1957,6 +2295,12 @@ class AgentGraph:
                 last_error = str(observation_result.get("reason") or "上一轮观察判断未完成")
 
             _skip_note = ""
+            # 联网搜索网页数量：前端过程行标注「检索到 N 个网页」
+            _web_count = None
+            if action == "search" and isinstance(execution_result.get("data"), dict):
+                _c = execution_result["data"].get("count")
+                if isinstance(_c, int) and _c > 0:
+                    _web_count = _c
             _sd = execution_result.get("data")
             if isinstance(_sd, dict) and _sd.get("skipped"):
                 _fl = ", ".join(_sd.get("files") or [])
@@ -1980,6 +2324,8 @@ class AgentGraph:
                     # 工具成功但观察判未完成 ≠ 工具失败，前端据此区分徽标语义
                     "tool_success": bool(execution_result.get("success", False)),
                     "progress": _is_progress,
+                    # 联网搜索（action=search）时带真实网页数，前端过程行标注
+                    "web_count": _web_count,
                     "todo_id": todo_id
                 })
 
@@ -1991,7 +2337,7 @@ class AgentGraph:
                 is_final=observation_result.get("completed", False),
                 success=observation_result.get("success", False),
                 iteration=iteration,
-                meta_data={"loop_index": loop_idx}
+                meta_data={"loop_index": loop_idx, "web_count": _web_count}
             )
 
             # 更新 state_manager 中的错误记录
@@ -2100,12 +2446,34 @@ class AgentGraph:
 
         # 循环退出收尾（阶段五：区分退出原因，修"重复调用 break 误报
         # 达到最大循环次数"的误导文案；轮次显示真实预算 _round_budget）
+        if exit_reason == "file_blocked":
+            logger.info(
+                f"[AgentGraph] 待办 {todo_id} 写文件计划被拦截3次，"
+                f"按已跳过文件产出完成")
+            summary = (
+                "咨询类任务不产出文件：写文件计划已被拦截，"
+                "基于已有检索结果直接完成，进入总结作答。"
+            )
+            return {
+                "success": True,
+                "summary": summary,
+                "iteration": loop_idx + 1,
+                "action": action,
+            }
         if exit_reason == "duplicate_call":
             logger.warning(
                 f"[AgentGraph] 待办 {todo_id} 相同调用重复中断（上限 {max_same_call} 次）")
             summary = (
                 f"相同调用重复达到上限({max_same_call}次)中断，未能完成。"
                 f"末次错误: {last_error}"
+            )
+        elif exit_reason == "loop_detector":
+            # A1 接线：LoopDetector 三类死循环保护触发，只断本待办循环
+            logger.warning(
+                f"[AgentGraph] 待办 {todo_id} 死循环保护中断: {last_error}")
+            summary = (
+                f"死循环保护中断，未能完成。原因: {last_error}。"
+                f"建议兜底: {loop_fallback}。末次错误: {last_error}"
             )
         else:
             logger.warning(f"[AgentGraph] 待办 {todo_id} 达到最大循环次数")
@@ -2116,9 +2484,10 @@ class AgentGraph:
             "success": False,
             "summary": summary,
             # 轮次=实际进入循环体的轮数：预算耗尽时 loop_idx 即轮数；
-            # 重复中断发生在第 loop_idx+1 轮内
+            # duplicate_call / loop_detector 中断发生在第 loop_idx+1 轮内
             "iteration": (
-                loop_idx + 1 if exit_reason == "duplicate_call" else loop_idx
+                loop_idx + 1 if exit_reason in ("duplicate_call", "loop_detector")
+                else loop_idx
             ),
             "action": action,
         }
@@ -2292,16 +2661,31 @@ class AgentGraph:
                 _guard["prev_op"] = "read"
                 _guard.setdefault("read_files", set()).update(_rp)
                 logger.info(f"[ReadbackGuard] 跳过写后读回: {sorted(_rp)}")
+                # P0 同款回注（2026-11-25 duplicate_read 修过、本分支漏了）：
+                # "内容还在上下文"被 ContextManager 折叠证伪，跳过时从磁盘
+                # 回注当前文本，模型拿到即可动手，不再因断粮重试读。
+                _snap = _read_files_snapshot(_rp, task_path)
+                _data_rw: dict[str, Any] = {
+                    "skipped": "read_after_write",
+                    "message": (
+                        f"已跳过写后读回（{'、'.join(sorted(_rp))}）："
+                        "刚写入的内容已随本反馈重新给出（见 data.content），"
+                        "写入结果本身已确认落盘。直接根据完成判定的缺件清单，"
+                        "批量写入缺失文件推进，再读同一文件不会推进任何进展。"
+                    ),
+                    "files": sorted(_rp),
+                }
+                if _snap:
+                    _data_rw["content"] = _snap
+                else:
+                    _data_rw["message"] = (
+                        f"已跳过写后读回（{'、'.join(sorted(_rp))}）："
+                        "内容回注失败（文件可能已移动/删除），用 list/search_files "
+                        "核对真实路径后直接动手 write/edit，禁止反复读取。"
+                    )
                 return {
                     "success": True,
-                    "data": {
-                        "skipped": "read_after_write",
-                        "message": (
-                            "已跳过写后读回：刚写入的内容仍在上下文，无需再读。"
-                            "直接根据完成判定的缺件清单，批量写入缺失文件推进。"
-                        ),
-                        "files": sorted(_rp),
-                    },
+                    "data": _data_rw,
                     "error": None,
                     "action": action,
                 }
@@ -2439,34 +2823,6 @@ class AgentGraph:
         state.context["intent_details"] = intent_result
         return state
 
-    async def _plan(self, state: AgentState) -> AgentState:
-        """制定执行计划"""
-        try:
-            plan = await self._planner.create_plan(state.task, state.intent)
-            state.plan = plan
-            logger.debug(f"[AgentGraph] 生成计划: {json.dumps(plan, ensure_ascii=False)[:200]}")
-        except Exception as e:
-            state.error = f"规划失败: {str(e)}"
-            logger.exception(f"[AgentGraph] 规划异常")
-        return state
-
-    def _all_steps_succeeded(self, results: list[dict[str, Any]]) -> bool:
-        """检查是否所有步骤都成功"""
-        if not results:
-            return False
-        return all(
-            r.get("result", {}).get("success", False) if isinstance(r, dict) else r.get("success", False)
-            for r in results
-        )
-
-    def _is_task_complete(self, state: AgentState) -> bool:
-        """判断任务是否完成"""
-        if state.error:
-            return True
-        if not state.results:
-            return False
-        return self._all_steps_succeeded(state.results)
-
     async def _integrate_results(self, state: AgentState) -> AgentState:
         """整合执行结果"""
         try:
@@ -2489,6 +2845,127 @@ class AgentGraph:
             state.error = f"结果整合失败: {str(e)}"
             logger.exception(f"[AgentGraph] 整合结果异常")
         return state
+
+    def _push_final_project_tree(
+        self,
+        state: AgentState,
+        context: ExecutionContext,
+        on_step: Callable[[str, dict[str, Any]], None] | None,
+    ) -> None:
+        """收尾时全量推一次文件树（2026-12-14 A 方案）。
+
+        project_tree 原本只在 file_operations/code_generator 成功后推
+        （_execute_todo_with_loop），而 sandbox 跑脚本落盘的产物（docx、
+        转换出的图片等）不走这两个 action → 中途永不推送，前端文件结构
+        停在最后一次写操作，最终交付文件界面上看不到（2026-12-13 生产
+        session_1797175535537：新闻整理.docx 在磁盘、刷新前结构区没有）。
+        收尾兜底推一次，complete 事件会让前端断开，必须推在它前面。
+        """
+        if not on_step:
+            return
+        try:
+            task_path = (
+                getattr(context, "task_path", None)
+                or (state.context or {}).get("task_path")
+            )
+            if not task_path:
+                return
+            from app.agent.skills.file_operations.skill import get_tasks_dir
+            base = get_tasks_dir() / task_path
+            children = _walk_dir(base, base) if base.exists() else []
+            if not children:
+                return  # 空树不推：前端 file_tree.length>0 才生效，避免无谓事件
+            on_step("project_tree", {
+                "project_name": task_path,
+                "task_path": task_path,
+                "files": [],
+                "file_tree": [{
+                    "name": task_path,
+                    "path": task_path,
+                    "type": "folder",
+                    "children": children,
+                }],
+            })
+            logger.info(f"[AgentGraph] 收尾推送全量文件树: {task_path} ({len(children)} 项)")
+        except Exception as e:  # noqa: BLE001 - 兜底推送失败不影响任务完成
+            logger.warning(f"[AgentGraph] 收尾文件树推送失败(忽略): {e}")
+
+    async def _finish_direct_answer(
+        self,
+        state: AgentState,
+        context: ExecutionContext,
+        on_step: Callable[[str, dict[str, Any]], None] | None,
+        task_id: str | None,
+        todos: list[dict[str, Any]],
+        answer: str,
+    ) -> dict[str, Any]:
+        """简单问答直答收尾（2026-12-11 用户需求）：待办落定 + 断点清理 + 结论事件。
+
+        顺序铁律：先落库（断点/任务状态）再发终态事件——前端收到 complete
+        即断开，后置操作会被取消打断（2026-11-14 TC-S16-03 实测）。
+        """
+        answer = answer.strip() or "（未生成回答）"
+        logger.info(f"[AgentGraph] 简单问答直答完成 ({len(answer)} chars)")
+        state.messages.append({"type": "final", "content": answer})
+        todo0 = todos[0] if todos else {}
+        state.results = [{
+            "todo_id": todo0.get("id", 1),
+            "todo_title": todo0.get("title", ""),
+            "result": {"summary": answer, "success": True, "data": answer},
+            "success": True,
+        }]
+        for t in state.context.get("_todos") or []:
+            if isinstance(t, dict):
+                t["status"] = "completed"
+        # 断点清理 + 任务完成先落库（见顺序铁律）
+        if self._state_manager:
+            try:
+                await self._state_manager.clear_state()
+            except Exception as _ce:
+                logger.warning(f"[AgentGraph] 直答断点清理失败(忽略): {_ce}")
+        if task_id:
+            task_manager.complete_task(task_id)
+        if on_step:
+            on_step("todo_complete", {"todo": {
+                "id": todo0.get("id", 1),
+                "title": todo0.get("title", ""),
+                "status": "completed",
+                "success": True,
+            }})
+            # final_summary → 前端结论卡 + assistant 消息落库；complete → 终态
+            on_step("final_summary", {
+                "summary": answer, "suggestions": [], "success": True})
+            on_step("complete", {"result": answer})
+        return self._format_response(state, context)
+
+    async def _record_task_experience(self, state: AgentState) -> None:
+        """B3-P0（2026-12-19）：任务成功收尾幂等落 1 条经验。
+
+        同 task/同摘要不重复写（只加 success_count）；任何失败仅告警，
+        绝不阻塞收尾主链。全程无 LLM 调用（用户铁律）。
+        """
+        try:
+            from app.agent.experience.recorder import record_task_experience
+
+            todos = (state.context or {}).get("_todos") or []
+            final_text = ""
+            for msg in reversed(state.messages or []):
+                if isinstance(msg, dict) and msg.get("type") == "final":
+                    final_text = str(msg.get("content") or "")
+                    break
+            await record_task_experience(
+                task=state.task or "",
+                task_type=state.intent or "general",
+                description=(
+                    f"任务: {(state.task or '')[:200]}；"
+                    f"待办 {len(todos) if isinstance(todos, list) else 0} 个；成功完成"
+                ),
+                solution=final_text[:2000],
+                steps=todos if isinstance(todos, list) else [],
+                metadata={"intent": state.intent},
+            )
+        except Exception as e:
+            logger.warning(f"[AgentGraph] 落任务经验失败（忽略，不阻塞收尾）: {e}")
 
     def _format_response(self, state: AgentState, context: ExecutionContext | None = None) -> dict[str, Any]:
         """格式化响应"""

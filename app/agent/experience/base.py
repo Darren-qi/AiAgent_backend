@@ -55,3 +55,19 @@ class BaseExperienceStore(ABC):
     async def increment_success(self, exp_id: str) -> None:
         """增加成功次数"""
         pass
+
+    async def find_by_task(self, task: str) -> list[Experience]:
+        """按任务原文/摘要精确查重（写入方幂等去重用）。
+
+        默认走 search 兜底后精确匹配（同 task 或同摘要命中）；
+        DB 实现应覆写为等值查询。失败返回空列表（查重失败宁可放过也不抛）。
+        """
+        try:
+            candidates = await self.search(query=task, top_k=20)
+        except Exception:
+            return []
+        return [
+            exp
+            for exp in candidates
+            if exp.task == task or (exp.description or "") == task
+        ]

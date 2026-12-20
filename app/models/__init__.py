@@ -14,6 +14,7 @@ from app.agent.memory.models import (  # noqa: F401
 )
 from app.db.base import Base, IDMixin, SoftDeleteMixin, TimestampMixin
 from app.models.action_journal import ActionJournal
+from app.models.email_verification import EmailVerification
 from app.models.execution_node import ExecutionNode
 from app.models.experience import (
     ExperienceModel,
@@ -47,6 +48,7 @@ __all__ = [
     "SessionFile",
     "ExecutionNode",
     "ActionJournal",
+    "EmailVerification",
     # Memory
     "ConversationMessage",
     "SemanticFact",

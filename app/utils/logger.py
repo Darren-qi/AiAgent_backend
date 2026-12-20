@@ -13,6 +13,21 @@ from pathlib import Path
 from loguru import logger
 
 
+# 项目根（app/utils/logger.py → parents[2] == backend 目录）。
+# 相对日志路径锚定此处，不随启动 CWD 漂移（C5，2026-12-19）。
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _resolve_log_path(log_file_path: str) -> Path:
+    """解析日志文件落点。
+
+    相对路径锚定 PROJECT_ROOT（config 描述"相对于 backend 目录"），
+    与启动 CWD 无关；绝对路径原样使用。
+    """
+    p = Path(log_file_path)
+    return p if p.is_absolute() else (PROJECT_ROOT / p)
+
+
 def setup_logger(
     log_level: str = "INFO",
     log_file_path: str | None = None,
@@ -64,7 +79,7 @@ def setup_logger(
 
     # 文件输出
     if log_file_path:
-        log_path = Path(log_file_path)
+        log_path = _resolve_log_path(log_file_path)
         log_path.parent.mkdir(parents=True, exist_ok=True)
 
         # 按日期和大小轮转
@@ -79,8 +94,10 @@ def setup_logger(
             diagnose=True,
         )
 
-    # 设置全局日志级别
-    logger.configure(handlers=[])
+    # 级别已在各 sink 上设置，这里不要再动 handler。
+    # 注意：禁止在此调用 logger.configure(handlers=...)——loguru 的
+    # configure(handlers=非 None) 会先移除全部现有 handler，等于把刚加的
+    # 控制台/文件 sink 清空（C5 根因：app.log 长期 0 字节）。2026-12-19 修复。
 
 
 def get_logger(name: str | None = None):

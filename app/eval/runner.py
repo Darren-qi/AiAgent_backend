@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 from app.eval.cases import EvalCase
@@ -18,6 +19,23 @@ from app.eval.metrics import build_timeline, compute_metrics
 from app.eval.schemas import CaseResult, TaskMetrics
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_run_files(case: EvalCase, session_id: str | None) -> list[Path]:
+    """replay JSONL 来源选择（Task 18，2026-12-20）。
+
+    case.run_file 指定 → 固定读 evals/snapshots/ 快照（测试刷新 logs/runs
+    不再漂移评测基准）；未指定 → find_run_files 取最新（旧行为，向后兼容）。
+    """
+    if case.run_file:
+        snap = Path(__file__).resolve().parents[2] / "evals" / "snapshots" / case.run_file
+        if not snap.exists():
+            raise FileNotFoundError(
+                f"case {case.id} 指定的快照不存在: {snap}"
+                "（复制 JSONL 进 evals/snapshots/ 或修正 case 的 run_file）"
+            )
+        return [snap]
+    return trace_collector.find_run_files(session_id)
 
 
 async def collect_replay(
@@ -74,7 +92,7 @@ async def collect_replay(
     # JSONL 采集
     events: list[dict] = []
     parse_errors = 0
-    run_files = trace_collector.find_run_files(session_id)
+    run_files = resolve_run_files(case, session_id)
     if run_files:
         events, parse_errors = trace_collector.parse_run_events(run_files)
         if case.turn == "last":

@@ -30,6 +30,8 @@ QUICK_TODOS_PROMPT = """你是一个任务规划专家。请将用户任务分�
 ## 输出要求
 1. 简单任务：只输出 1 条待办（把任务本身作为一条直接执行的动作），
    且该行末尾必须附加标记 ` [SIMPLE]`，不再输出其他待办。
+   特例——纯文字问答（解释概念、回答问题、闲聊：直接用文字回答即可，
+   不需要调用任何工具、不需要生成或修改任何文件）该行改标 ` [CHAT]`。
 2. 复杂任务：只输出 2-5 个待办事项，不要太多；每行一个，格式: `- [ ] 事项描述`
 3. 事项描述要简洁，一行说完；不要详细展开每个步骤的实现细节
 4. 每个待办负责 1-3 个文件的产出；纯骨架/配置类互不依赖的新建文件可合并为一条待办批量产出（执行时一次并发建完）；有逻辑关联的 4 个以上文件仍拆多条待办（如"搭建项目骨架"和"创建组件"分开写）
@@ -38,6 +40,15 @@ QUICK_TODOS_PROMPT = """你是一个任务规划专家。请将用户任务分�
    （如"扫描根目录并将文件移入对应子目录"）；
    要求"只保留/全部移入/清理掉"这类状态型任务，最后一条必须是校验最终状态的待办
 6. 涉及移动、删除、整理多个文件或改变目录结构的任务，一律按复杂任务拆解，不得标 [SIMPLE]
+   [CHAT] 判定要点：问题本身不需要产出任何文件或工具调用（如"什么是递归""这句话什么意思"
+   "给我讲讲X"）才标 [CHAT]；只要可能需要写文件/执行命令/查资料，就按上面规则正常输出。
+   涉及最新信息、实时数据、网页资料（新闻、价格、政策、刚发生的事、网上能查到的内容）
+   的问题**不算** [CHAT]——模型记忆会过时，应生成待办由执行引擎调用 search 联网检索后回答；
+   但这类联网咨询的产出就是回答本身：只拆检索/分析类待办，禁止拆出写文件/生成汇总文档的待办
+   （检索完成后由完成总结直接作答，除非用户点名要把结果存成文件）。
+   **所有任务通用**：除非用户明确点名要产出文件，任何待办的描述里都不得出现
+   "写文件/生成报告/保存为文档/输出到文件"字样——分析、咨询、调研类任务的汇总待办
+   一律写成"汇总分析结果/综述回答"，产出显示在对话里（执行引擎会对违规写文件计划强制拦截）
 7. 任务目录是临时代码沙箱：默认不把仓库/CI 基建（.github/、.git/、.gitlab-ci.yml 等）
    和缓存目录（.cache/ 等）当作待办产出，除非用户点名要求生成这类文件
    （如明确要 GitHub Actions / GitLab CI 配置）
@@ -58,6 +69,14 @@ QUICK_TODOS_PROMPT = """你是一个任务规划专家。请将用户任务分�
 - [ ] 获取网页内容
 - [ ] 解析新闻数据
 - [ ] 保存到文件
+
+输入: "中国厨师在美遇害是怎么回事？"
+输出（联网咨询：只检索，回答直接显示在对话里，不产出任何文件）:
+- [ ] 联网检索相关新闻并综述回答 [SIMPLE]
+
+输入: "什么是递归？"
+输出（纯问答 → [CHAT]，一次 LLM 调用直接作答、不进执行引擎）:
+- [ ] 直接回答：什么是递归 [CHAT]
 
 请为以下任务生成待办："""
 
@@ -114,123 +133,10 @@ title: {title}
 10. 所有 path 参数必须与【任务目录现有文件】清单里的相对路径逐字一致：文件在子目录就必须带前缀（清单里是 app/extensions.py 就读 app/extensions.py，不许写裸的 extensions.py）；清单是本轮开始时的快照，移动/新建后会过期——对清单没有或没把握的**已有**路径，本轮先用 operation=list 看一次真实目录树再访问，禁止凭待办文字臆测目录（如想当然的 backend/）；**例外：清单没有 = 该文件尚不存在**——要创建它就本轮直接 write（自动建父目录），禁止先 operation=read/list 去"确认"一个本就不存在的文件（确认动作必然报错、白烧轮次）；"没把握"仅指路径形态拿不准（相对前缀对不对）时才 list
 11. 观察结果是"工具执行失败"时：下一轮必须修正参数后**重试同一个动作**（缺参数就补参数、路径错就改正路径），最多连续重试 2 次；连续失败才允许换替代路径。**例外：错误是"文件不存在"且该文件是本待办要新建的产出 → 禁止重试 read/list，本轮立即改用 operation=write 直写**（read 一个不存在的文件重试多少次都是同样的错）。禁止用连续的只读动作绕开失败——只读不产生进展，会耗尽轮次预算导致待办判失败
 12. 带结构要求的待办（如"只显示两个子目录""文件全部归类"）收尾前必须 operation=list 看一次真实根目录逐条核对，真实结构与要求一致才允许写完成结论；根目录条目**含隐藏文件**（.gitignore/.env.example 等）也算数——要求"根目录只剩两个子目录"时隐藏文件同样是残留，删除或移入子目录；禁止凭记忆里的计划宣布达成——移动类任务要确认原位置没有漏搬的残留文件
-13. write **新建**文件成功后不要读回确认——你刚生成的内容就在上下文里，直接看观察里的缺件清单推进下一批（缺什么写什么，写完看完成判定），"读一遍刚写的文件确认结构"是浪费轮次；同理，**新建文件前也禁止先 read 它**（文件不存在，read 必失败）。只允许三种读：①写依赖方前读被依赖文件（如写 routes.py 前读 models.py 拿字段）②覆盖/重写已有文件前读全其内容 ③观察报该文件写入异常需排障
+13. write **新建**文件成功后不要读回确认——你刚生成的内容就在上下文里，直接看观察里的缺件清单推进下一批（缺什么写什么，写完看完成判定），"读一遍刚写的文件确认结构"是浪费轮次；同理，**新建文件前也禁止先 read 它**（文件不存在，read 必失败）。只允许三种读：①写依赖方前读被依赖文件（如写 routes.py 前读 models.py 拿字段）②覆盖/重写已有文件前读全其内容 ③观察报该文件写入异常需排障；执行结果出现 `skipped`（已跳过写后读回/重复读）= 系统已把该文件内容随反馈给出并接管了这次读，**同文件禁止再发起第 2 次 read**，直接按缺件清单动手 write/edit
 14. 任务目录是临时代码沙箱：**不主动新建仓库/CI 基建与缓存目录**（.github/、.git/、.gitlab-ci.yml、.travis.yml、.cache/ 等）——目录里只放项目代码；仅当用户点名要求时才写这类文件（如明确要 GitHub Actions 配置）。pip/pytest 缓存由沙箱自动外置，禁止手工创建缓存目录
 
 请输出你的思考："""
-
-# Planning 阶段 Prompt - 生成执行计划
-PLANNING_PROMPT = """基于你的思考，制定具体的执行动作。
-
-## 用户任务
-{task}
-
-## 当前待办
-todo_id: {todo_id}
-title: {title}
-
-## 你的思考
-{thought}
-
-## 可用工具
-{skill_list}
-
-## 输出要求
-1. 选择最合适的工具/动作
-2. 给出具体的参数
-3. 简洁明了
-
-## 重要：技能选择和参数格式
-
-### 代码生成任务 → 使用 code_generator（首选！）
-**生成代码文件时必须用 code_generator，不要用 file_operations！**
-code_generator 会自动写入文件，参数格式：
-动作: code_generator
-参数: {"language": "python", "framework": "flask", "requirements": "创建 Flask 博客项目，包含 models.py, routes.py, templates/"}
-原因: 生成完整的 Flask 博客代码
-
-### 代码定位 → 使用 search_files（先搜后读）
-**在任务目录里找代码/文件时优先 search_files，不要靠 read 整读或 list 逐层翻：**
-参数: {"pattern": "delete|remove", "target": "content", "output_mode": "content"}
-- target=content 按正则搜内容（返回 文件:行号: 匹配行）；target=files 按文件名 glob 找文件
-- output_mode: content（明细）/ files_only（仅文件）/ count（每文件命中数，先探分布）
-- 拿到行号后用 file_operations read 精读：offset=行号-10, limit=80（content 带行号仅用于定位，写回文件时不要带行号）
-
-### 简单文件操作 → 使用 file_operations
-**读取、列出、删除、移动/归类、局部修改已有文件时使用 file_operations！**
-参数必须是 JSON 格式：
-- `operation`: create/write/read/list/delete/edit/move
-- `path`: 文件路径（必须用 path！不是 filename）
-- `content`: 文件内容（write 时需要）
-- `files`: 批量写入数组（write 时可替代 path+content）：[{"path": "a.py", "content": "..."}, {"path": "b.py", "content": "..."}]——互不依赖的新建文件一次并发写完，骨架类禁止逐文件多轮；单次≤4文件、总内容≤6000字，超出拆多次调用（防输出截断成残缺 JSON）
-- `dest`: move 的目标路径（move 时需要；移动类任务禁止用 write 在目标处重建副本）
-- `old_text`/`new_text`/`replace_all`: edit 局部替换（old_text 必须与文件逐字一致且唯一；命中多处才传 replace_all=true）
-- `offset`/`limit`: read 分页（默认读前 200 行；大文件按需指定 offset 续读）
-
-### 运行测试/脚本 → 使用 sandbox
-**需要实际执行 Python 代码或跑测试时用 sandbox，只支持 code/file 二选一：**
-- `code`: 要执行的完整 Python 源码
-- `file`: 任务目录内脚本的相对路径（运行它，不是写入它）
-- `timeout`: 超时秒数（可选，默认 30，最大 60）
-- **不支持 command/exec/workdir/cwd 等键**——传了会被判"计划参数无效"
-
-**运行测试文件（正确）：**
-动作: sandbox
-参数: {"file": "tests/test_models.py", "timeout": 30}
-原因: 实跑测试拿真实结果
-
-**执行代码片段（正确）：**
-动作: sandbox
-参数: {"code": "import app; print('ok')"}
-原因: 验证模块可导入
-
-### 示例
-
-**写入简单文件：**
-动作: file_operations
-参数: {"operation": "write", "path": "requirements.txt", "content": "Flask>=3.0"}
-原因: 创建依赖文件
-
-**批量创建多个互不关联的文件（项目骨架，一次并发建完）：**
-动作: file_operations
-参数: {"operation": "write", "files": [{"path": "config.py", "content": "..."}, {"path": "app/__init__.py", "content": "..."}, {"path": "requirements.txt", "content": "Flask>=3.0"}]}
-原因: 三个文件互不依赖，批量并发落盘，避免逐文件多轮等待
-
-**读取文件：**
-动作: file_operations
-参数: {"operation": "read", "path": "app.py"}
-原因: 检查文件内容
-
-**局部修改已有文件（改动幅度判断为局部时优先）：**
-动作: file_operations
-参数: {"operation": "edit", "path": "app.py", "old_text": "要改的原文片段", "new_text": "替换后的新文本"}
-原因: 只替换这一处，文件其余部分不动
-
-**移动/归类文件（"统一放到xx目录"类任务专用）：**
-动作: file_operations
-参数: {"operation": "move", "path": "main.py", "dest": "backend/main.py"}
-原因: 把根目录 main.py 搬进 backend，移动后原位置不再保留
-
-## 错误示例（绝对不要这样写）
-❌ 用 file_operations 写复杂的代码文件（应该用 code_generator）
-❌ 参数: {"filename": "app.py", "content": "..."}（参数名错误，应该用 path）
-❌ 参数: operation: write, path: app.py, content: ...（不是 JSON 格式）
-❌ 参数: {"command": "pytest", "workdir": "..."}（sandbox 不支持 command/workdir，测试用 file=脚本相对路径）
-❌ 参数: {"exec": "print(1)", "timeout": 30}（exec 不是合法键，代码片段用 code）
-
-## 目标文件（必须输出）
-- 列出**本轮**动作会创建或修改的文件（相对任务目录的路径，含扩展名），逗号分隔，最多3个
-- 只列本待办标题范围内的产出；整个项目的文件清单分摊到各待办/各轮次，不要一次列全
-- 本待办不产出任何文件时写: 目标文件: 无
-- 修改已有文件算目标文件（列出被改的文件）；改动是局部还是重写级由你在计划里判断：局部改用 edit、重写级才全量覆盖
-- 新功能必须生成新文件；只有待办标题就是修改某个已有文件时才允许改它
-
-请输出（四行，缺一不可）：
-动作: <action_name>
-参数: {"key": "value"}
-原因: <为什么选择这个动作>
-目标文件: <file1.py, file2.py；无则写"无">
-"""
 
 # Observation 阶段 Prompt - 验证结果
 OBSERVATION_PROMPT = """观察执行结果，判断待办是否完成。
@@ -272,9 +178,18 @@ action: {action}
 6. **移动/归类/整理/迁移类待办**（按待办标题语义判断）：完成 = 目标位置已有该文件，
    **且【任务目录现有文件】中原位置已不再有它**。只在目标位置新建了副本、
    原文件仍留在原处 = 未完成，reason 点名仍留在原位置的文件。
-7. **状态必须与原因自洽**：本轮某个动作成功执行 ≠ 待办完成。判"已完成"前对照当前待办
+7. **检索/信息类待办**（search 联网查信息、行情、新闻后汇总分析）：完成 = 待办要求的
+   **每个实体都实际检索到了结果**。覆盖判定只认**结果证据**：输入的【历史检索累计】
+   段（各轮 search 返回的结果标题）+ 本轮 data.results 合并，某实体在结果标题/
+   摘要中出现过才算覆盖。**禁止把查询词当覆盖证据**——queries 里含某股票但返回
+   结果里没有它的页面 = 该实体未覆盖，必须继续检索直到每只都有结果。覆盖按本
+   待办全部历史轮累计，不要只看本轮。深度数据（完整财报数值/机构目标价）不要求，
+   结果页摘要里的价格/新闻即可，深度缺口写进 reason 供总结阶段说明。
+   **反例（禁止）**：查询词含"立讯精密""东材科技"但返回结果里没有它们的页面，
+   拿"查询词已纳入检索范围"当覆盖判完成——用户会看到有的股票有详情、有的没有。
+8. **状态必须与原因自洽**：本轮某个动作成功执行 ≠ 待办完成。判"已完成"前对照当前待办
    标题的全部目标逐项核对；只要原因里写明还有任何未达成的内容，完成状态就不得标"已完成"。
-8. **reason 只写本步结果与问题**：说明本轮动作的结果与具体缺口/报错（做了什么、还缺
+9. **reason 只写本步结果与问题**：说明本轮动作的结果与具体缺口/报错（做了什么、还缺
    什么文件、报错原文），不要以"待办未完成"这类状态断言开头——状态由完成状态行
    单独表达，reason 重复状态会让读者误以为本步操作失败。
 
@@ -413,6 +328,10 @@ class Planner(LLMChatMixin):
 4. 每个步骤必须有实际意义，不能是空步骤
 5. 参数必须符合 Skill 定义，不需要的参数可省略
 6. 确保步骤之间有明确的数据流动
+7. **文件产出分流**：只有用户明确要求保存/生成/导出文件时才允许 file_operations
+   步骤；分析、问答、检索、调研类任务的产出是对话里的回答本身——禁止安排
+   写文件/生成报告的步骤，description 里也不要出现"生成xx.md/写入报告"字样
+   （检索完由完成总结直接作答）
 
 ## 示例：
 输入: "爬取某网站新闻并保存到文件"
@@ -583,6 +502,20 @@ class Planner(LLMChatMixin):
             if match:
                 title = match.group(1).strip()
                 if title:
+                    # 纯文字问答标记（2026-12-11 用户需求）：一次 LLM 调用直接
+                    # 作答，不拆待办、不走执行引擎、不生成文件（直答路由见 AgentGraph）
+                    if "[CHAT]" in title.upper():
+                        title = re.sub(r'\s*\[CHAT\]', '', title, flags=re.IGNORECASE).strip()
+                        todos = [{
+                            "id": 1,
+                            "title": title,
+                            "action": None,
+                            "params": {},
+                            "status": "pending",
+                            "simple": True,
+                            "chat": True,
+                        }]
+                        break
                     # 简单任务标记：去掉标记文本，标记到 todo 上，只保留这一条
                     if "[SIMPLE]" in title.upper():
                         title = re.sub(r'\s*\[SIMPLE\]', '', title, flags=re.IGNORECASE).strip()
@@ -619,103 +552,26 @@ class Planner(LLMChatMixin):
             "status": "pending"
         }]
 
-    async def think(self, task: str, todo: dict[str, Any], context: str = "") -> str:
-        """
-        Thought 阶段：分析当前状态
-
-        Args:
-            task: 用户任务
-            todo: 当前待办项
-            context: 历史上下文
-
-        Returns:
-            思考结果
-        """
-        prompt = THOUGHT_PROMPT.format(
-            task=task,
-            todo_id=todo.get("id", 0),
-            title=todo.get("title", ""),
-            context=context or "（无历史记录）"
+    async def direct_answer(self, task: str, history_note: str = "") -> str:
+        """简单问答直答（2026-12-11 用户需求）：[CHAT] 初判的任务一次 LLM
+        调用直接作答——不拆待办、不走执行引擎、不生成文件。"""
+        content = ""
+        if history_note:
+            content += history_note + "\n\n"
+        content += (
+            "你是 RiffCode 的 AI 助手。请直接回答用户的问题，要求：\n"
+            "- 直接给出答案，简洁、准确、中文\n"
+            "- 不调用任何工具，不生成任何文件，不输出执行计划或待办清单\n\n"
+            f"用户问题：{task}"
         )
-
-        try:
-            response = await self._llm_chat(
-                messages=[{"role": "user", "content": prompt}],
-                model=None,
-                strategy="quality",
-                temperature=0.5,
-                max_tokens=800,
-            )
-            return response.content.strip()
-        except asyncio.CancelledError:
-            logger.warning(f"[Planner] think LLM 调用被取消")
-            raise  # 传播取消信号，不吞掉
-        except Exception as e:
-            logger.warning(f"[Planner] Thought 阶段失败: {e}")
-            return f"思考中...（LLM 调用失败: {e}）"
-
-    async def plan_action(
-        self,
-        task: str,
-        todo: dict[str, Any],
-        thought: str
-    ) -> dict[str, Any]:
-        """
-        Planning 阶段：生成执行动作
-
-        Args:
-            task: 用户任务
-            todo: 当前待办项
-            thought: 思考结果
-
-        Returns:
-            动作配置 {action, params, reason}
-        """
-        skill_list = self._get_skill_list_str(stage="execute")
-        # 执行期规划注入紧凑参数 schema（生产 session_1795066602864：
-        # 无反馈路径此前零 schema 注入，模型自造 command/workdir 键）
-        schema_block = self._execute_skill_schema_block()
-        if schema_block:
-            skill_list = f"{skill_list}\n\n{schema_block}"
-
-        prompt = PLANNING_PROMPT.format(
-            task=task,
-            todo_id=todo.get("id", 0),
-            title=todo.get("title", ""),
-            thought=thought,
-            skill_list=skill_list
+        response = await self._llm_chat(
+            messages=[{"role": "user", "content": content}],
+            model=None,
+            strategy="quality",
+            temperature=0.3,
+            max_tokens=3000,
         )
-
-        try:
-            response = await self._llm_chat(
-                messages=[{"role": "user", "content": prompt}],
-                model=None,
-                strategy="quality",
-                temperature=0.3,
-                # write 场景 content 会带整段代码，500 token 截断后 JSON 解析失败
-                max_tokens=4096,
-            )
-
-            content = response.content.strip()
-            plan_result = self._parse_planning_response(content, todo)
-
-            # 验证并补充必要参数；补后重算 params_invalid（补默认键可能改变结构）
-            plan_result["params"] = self._ensure_required_params(
-                plan_result["action"],
-                plan_result["params"],
-                todo
-            )
-            self._refresh_params_invalid(plan_result)
-
-            return plan_result
-
-        except Exception as e:
-            logger.warning(f"[Planner] Planning 阶段失败: {e}")
-            return {
-                "action": "general_response",
-                "params": {"input": f"执行待办: {todo.get('title', '')}"},
-                "reason": f"降级执行（LLM 调用失败: {e}）"
-            }
+        return (response.content or "").strip()
 
     def _skill_schema_hint(self, skill_name: str) -> str:
         """JIT（方案 §3-12）：平时 prompt 只带"名称+一句话"技能清单；
@@ -838,28 +694,36 @@ class Planner(LLMChatMixin):
         self,
         task: str,
         todo: dict[str, Any],
-        thought: str,
+        thought_context: str,
         last_error: str = None,
         last_result: str = None,
         last_action: str = None,
         last_error_code: str = None,
+        stale_rounds: int = 0,
     ) -> dict[str, Any]:
         """
-        Planning 阶段：生成执行动作（带错误反馈）
+        Planning 阶段：一次 LLM 调用同时产出思考与执行动作（阶段二合并，2026-12-09）
 
-        如果上一步执行失败，会分析错误原因并调整参数。
+        原 think+plan 两次调用共享同一份上下文、think 全文还被 plan 再读一遍
+        （生产 57 步任务取证：45 次 LLM 调用中 think/plan 各 16 次）。上一步
+        执行失败时在同一次调用内分析错误原因并调整参数。
 
         Args:
             task: 用户任务
             todo: 当前待办项
-            thought: 思考结果
+            thought_context: 思考上下文（历史观察/失败信息/目录清单/召回，
+                即原 think 的输入，同时充当本方法"先思考"的材料）
             last_error: 上一步的错误信息
             last_result: 上一步的执行结果
             last_action: 上一步选中的技能名（JIT：出错才注入其全量 schema）
             last_error_code: 上一步结构化错误码（TOOL_ERROR_CODES，优先按 code 分支）
+            stale_rounds: 同目标连击轮数（main_graph 结构化计数，≥3 触发停滞
+                提示）。渐进式空转（同 path 反复重写、params 略变）绕过
+                duplicate_call 全等比对与 LoopDetector 措辞比对，由此补位
 
         Returns:
-            动作配置 {action, params, reason}
+            动作配置 {thought, action, params, reason, target_files}；
+            thought 为模型本轮输出的思考正文（缺失时由调用方兜底）
         """
         # todos 已建 → 执行期（阶段四：执行期全量注入）
         skill_list = self._get_skill_list_str(stage="execute")
@@ -893,19 +757,36 @@ class Planner(LLMChatMixin):
         # 阶段四试点：file_operations 参数段从 frontmatter 渲染（唯一权威）
         file_ops_doc = self._render_skill_params("file_operations")
         sandbox_doc = self._render_skill_params("sandbox")
-        prompt = f"""基于你的思考，制定具体的执行动作。
-
-## 用户任务
-{task}
-
-## 当前待办
-todo_id: {todo.get("id", 0)}
-title: {todo.get("title", "")}
-
-## 你的思考
-{thought}
+        # 阶段二（2026-12-09）：think+plan 合并——复用 THOUGHT_PROMPT 全文
+        # （规则1-14 是行为载体，test_thought_rules 独立回归），只剥掉其
+        # 收尾指令"请输出你的思考："，输出统一由本 prompt 的输出格式收口。
+        thought_head = THOUGHT_PROMPT.format(
+            task=task,
+            todo_id=todo.get("id", 0),
+            title=todo.get("title", ""),
+            context=thought_context or "（无历史记录）",
+        )
+        _footer = "请输出你的思考："
+        if _footer in thought_head:
+            thought_head = thought_head.rsplit(_footer, 1)[0]
+        else:
+            logger.warning(
+                "[Planner] THOUGHT_PROMPT 收尾指令未找到，"
+                "合并 prompt 可能双重收口（prompt 改版需同步本方法）"
+            )
+        # 停滞提示（Task 17，2026-12-20）：只提醒不中断——合法分块写同 path
+        # 也会被提醒但可继续。原则性表述，不穷举具体错误类型（LLM 通用判断铁律）
+        stale_section = ""
+        if stale_rounds and stale_rounds >= 3:
+            stale_section = f"""
+## 进度停滞提示
+已连续 {stale_rounds} 轮对同一目标执行同类操作，但本待办仍未完成。
+不要继续重复同样动作：先核对任务要求与当前产出的差距——是参数/内容不对，
+还是这一步根本不必要？换一种方式推进；确实无法推进就如实报告卡点。
+"""
+        prompt = f"""{thought_head.rstrip()}
 {feedback_section}
-
+{stale_section}
 ## 可用工具
 {skill_list}
 
@@ -935,8 +816,9 @@ title: {todo.get("title", "")}
 ❌ 错误: {{"command": "pytest", "workdir": "..."}}（不支持 command/workdir，测试用 file=脚本相对路径）
 ❌ 错误: {{"exec": "print(1)", "timeout": 30}}（exec 不是合法键，代码片段用 code）
 
-## 输出格式（严格按此格式）
+## 输出格式（严格按此格式，五行缺一不可）
 ```
+思考: <≤150字：按上方思考要求分析现状与上一步执行结果，给出本轮策略>
 动作: <action_name>
 参数: {{"key": "value", "key2": "value2"}}
 原因: <为什么选择这个动作>
@@ -950,7 +832,8 @@ title: {todo.get("title", "")}
                 strategy="quality",
                 temperature=0.3,
                 # content 里要放整段代码，500 token 会硬截断导致 JSON 解析失败
-                max_tokens=4096,
+                # 阶段二合并后输出多一行"思考"（约200 token），4096→4608 留量
+                max_tokens=4608,
             )
 
             content = response.content.strip()
@@ -1052,6 +935,11 @@ old_text 所在块级一致——类体/函数体内的语句不得顶格（顶�
 模块层，引发未定义名称）；报"未定义名称"就补 import/定义或修正作用域错位。
 禁止绕过（改后缀、拆行绕检等）。
 """,
+            "EXIT_NONZERO": """
+**错误分析**: 进程真执行了但退出码非零（error_code=EXIT_NONZERO，如测试未通过、脚本报错）。
+**修正策略**: 这不是工具故障——读取输出/traceback 定位失败原因，修改被测代码或测试后重跑；
+不要换工具、不要怀疑参数形态；同一失败原样重试不超过一次，仍不过就如实报告进度。
+""",
         }
         if last_error_code in code_hints:
             return code_hints[last_error_code]
@@ -1148,6 +1036,16 @@ old_text 所在块级一致——类体/函数体内的语句不得顶格（顶�
             "params": todo.get("params", {}),
             "reason": ""
         }
+
+        # 解析思考（阶段二 2026-12-09：思考与规划同一次 LLM 调用产出）。
+        # 行首锚定且必须出现在首个"动作:"行之前——防止参数正文里出现
+        # 行首"思考:"字样时误剥响应中段；抽出后从文本剥除，防思考正文
+        # 里的"动作:"字样污染动作正则。
+        _th = re.search(r'(?m)^\s*思考[:：]\s*(.+?)\n(?=^\s*动作[:：])', content, re.DOTALL)
+        _act0 = re.search(r'(?m)^\s*动作[:：]', content)
+        if _th and (_act0 is None or _th.start() < _act0.start()):
+            result["thought"] = _th.group(1).strip()
+            content = content[_th.end():]
 
         # 解析动作
         action_match = re.search(r'动作[:：]\s*(\w+)', content)
@@ -1617,13 +1515,32 @@ old_text 所在块级一致——类体/函数体内的语句不得顶格（顶�
         return descriptions.get(action, "执行操作")
 
     async def _retrieve_similar_experiences(self, task: str) -> str | None:
-        """从经验库检索相似经验（预留接口）"""
-        # TODO: 后续集成经验库
-        # from app.agent.experience.retriever import ExperienceRetriever
-        # retriever = ExperienceRetriever()
-        # experiences = await retriever.retrieve(task, top_k=2)
-        # ...
-        return None
+        """从经验库检索相似经验（B3-P0 接线，2026-12-19）。
+
+        实现说明（替代原 TODO 预留区）：直接走经验 store 的子串/关键词检索
+        （`store_factory.get_experience_store()` → PgExperienceStore ILIKE /
+        MemoryExperienceStore 子串匹配），**不做 LLM 逐条打分**——打分是
+        "伪嵌入"高成本路径（用户铁律，见 docs/RiffCode项目实现细节梳理.md §11 B3），
+        向量检索留 P1 pgvector。任何失败降级返回 None，绝不阻塞规划主链。
+        """
+        try:
+            from app.agent.experience.store_factory import get_experience_store
+
+            store = get_experience_store()
+            experiences = await store.search(query=task, top_k=2)
+            if not experiences:
+                return None
+
+            lines = []
+            for exp in experiences:
+                lines.append(
+                    f"- 任务: {exp.task[:120]}\n"
+                    f"  成功做法: {(exp.solution or exp.description or '')[:300]}"
+                )
+            return "\n".join(lines)
+        except Exception as e:
+            logger.warning(f"[Planner] 检索相似经验失败（降级，不阻塞规划）: {e}")
+            return None
 
     def _parse_plan(self, content: str, task: str, intent: str) -> list[dict[str, Any]] | None:
         """解析 LLM 返回的计划"""

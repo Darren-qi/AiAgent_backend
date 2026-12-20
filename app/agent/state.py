@@ -214,10 +214,8 @@ class LoopDetector:
         current_plan: list[dict[str, Any]]
     ) -> bool:
         """检测精确循环: 相同计划执行超过阈值"""
-        if len(plan_history) < self.exact_loop_threshold:
-            return False
-
-        # 计算当前计划与历史的匹配次数
+        # 计算当前计划与历史的匹配次数（历史 2 条全同 + 当前 = 第 3 次即触发；
+        # 旧实现 len < threshold 短路会把第 3 次挡掉，实际要第 4 次才触发）
         match_count = sum(
             1 for plan in plan_history
             if self._plans_equal(plan, current_plan)
@@ -261,8 +259,14 @@ class LoopDetector:
                 self._find_plan_index(last_4[2], plan_history),
                 self._find_plan_index(last_4[3], plan_history),
             ]
-            # 检查是否为ABAB或BABA模式
-            if pattern[0] != pattern[1] and pattern[1] == pattern[2] and pattern[2] != pattern[3]:
+            # 检查是否为ABAB或BABA模式：
+            # _find_plan_index 返回该计划在历史中的**首个**索引，
+            # ABAB → [0,1,0,1]、BABA → [1,0,1,0]，
+            # 故判据为 首尾异位 + 偶奇位各自相等（旧条件 pattern[1]==pattern[2]
+            # 对 [0,1,0,1] 恒假，振荡分支从未触发过）
+            if (pattern[0] != pattern[1]
+                    and pattern[0] == pattern[2]
+                    and pattern[1] == pattern[3]):
                 # 进一步确认交替模式
                 alternating = True
                 for i in range(len(pattern) - 1):

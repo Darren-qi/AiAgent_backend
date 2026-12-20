@@ -7,8 +7,6 @@ from app.agent.llm.factory import LLMFactory
 
 logger = logging.getLogger(__name__)
 
-NOTICE = "已达30轮上限"
-
 HINT = "已达30轮上限,本轮强制结束;如需继续执行,请输入:继续执行"
 
 async def judge_continue(task: str, prior: str) -> bool:

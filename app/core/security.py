@@ -10,6 +10,7 @@ from typing import Any
 
 from jose import JWTError, jwt
 from passlib.context import CryptContext
+from passlib.exc import UnknownHashError
 
 from app.core.config import get_settings
 
@@ -41,13 +42,22 @@ class SecurityManager:
         """
         return pwd_context.hash(password)
 
-    def verify_password(self, plain_password: str, hashed_password: str) -> bool:
+    def verify_password(self, plain_password: str, hashed_password: str | None) -> bool:
         """
         验证密码是否正确
 
         自动处理盐值，无需手动比较。
+        hash 不可识别（SSO 占位符 '!'、空串、损坏值）时按"密码不匹配"返回
+        False，不抛异常——passlib 对不可识别 hash 抛 UnknownHashError，直接
+        上抛会让密码登录/改密码变 500（2026-12-10 生产 qi.yunhe 实测）。
+        False 与"用户不存在"同表现，不泄露账号有无密码。
         """
-        return pwd_context.verify(plain_password, hashed_password)
+        if not hashed_password or not isinstance(hashed_password, str):
+            return False
+        try:
+            return pwd_context.verify(plain_password, hashed_password)
+        except UnknownHashError:
+            return False
 
     # =========================================
     # JWT 操作
@@ -171,8 +181,8 @@ def hash_password(password: str) -> str:
     return security_manager.hash_password(password)
 
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """快捷函数：验证密码"""
+def verify_password(plain_password: str, hashed_password: str | None) -> bool:
+    """快捷函数：验证密码（hash 不可识别时返回 False，见 SecurityManager.verify_password）"""
     return security_manager.verify_password(plain_password, hashed_password)
 
 

@@ -164,6 +164,11 @@ async def init_db() -> None:
 
     await sweep_orphan_tasks()
 
+    # 孤儿任务目录清扫（C1）：对齐 DB 侧兜底，失败绝不阻塞启动
+    from app.agent.session_cleanup import sweep_orphan_tasks_dirs
+
+    await sweep_orphan_tasks_dirs()
+
 
 async def sweep_orphan_tasks() -> int:
     """清扫孤儿任务（阶段八 P1，2026-11-18）。

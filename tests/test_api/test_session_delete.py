@@ -18,6 +18,10 @@ class _DummySession:
         return False
 
 
+async def _noop_owner(session_id, user):
+    """这两例测级联清理、不测鉴权（鉴权见 test_endpoint_auth_guard.py）。"""
+
+
 class TestDeleteSessionCascade:
     @pytest.mark.asyncio
     async def test_delete_calls_cleanup(self):
@@ -33,6 +37,8 @@ class TestDeleteSessionCascade:
 
         with patch("app.api.v1.endpoints.agent.AsyncSessionLocal",
                    lambda: _DummySession()), \
+             patch("app.api.v1.endpoints.agent._assert_session_owner",
+                   _noop_owner), \
              patch("app.agent.session_cleanup.cleanup_session",
                    side_effect=fake_cleanup):
             async with AsyncClient(transport=ASGITransport(app=app),
@@ -55,6 +61,8 @@ class TestDeleteSessionCascade:
 
         with patch("app.api.v1.endpoints.agent.AsyncSessionLocal",
                    lambda: _DummySession()), \
+             patch("app.api.v1.endpoints.agent._assert_session_owner",
+                   _noop_owner), \
              patch("app.agent.session_cleanup.cleanup_session",
                    side_effect=boom):
             async with AsyncClient(transport=ASGITransport(app=app),

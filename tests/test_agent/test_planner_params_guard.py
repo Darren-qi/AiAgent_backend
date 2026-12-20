@@ -208,8 +208,8 @@ def test_compact_line_renders_param_keys():
 def test_planning_prompt_has_sandbox_examples():
     """活路径 prompt（plan_action_with_feedback 的 f-string 模板源）含 sandbox 正误示例。
 
-    模块级 PLANNING_PROMPT 属 plan_action 死路径（零调用方），此处只断言
-    活路径用到的示例文案在源码模板中（双花括号转义形态）。
+    只断言活路径用到的示例文案在源码模板中（双花括号转义形态）；
+    模块级 PLANNING_PROMPT 已随 plan_action 死路径删除（Task 6，2026-12-19）。
     """
     import inspect
     src = inspect.getsource(Planner.plan_action_with_feedback)
