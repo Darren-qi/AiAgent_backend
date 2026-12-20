@@ -15,6 +15,7 @@ defaults:
 cases:
   - id: EV-REPLAY-001
     name: billing 累计任务回放最后一轮（DB+JSONL 双全）
+    run_file: test_session_billing_accum_20261219_213612.jsonl  # Task 18 快照固定，防测试刷新漂移
     session_id: test_session_billing_accum
     turn: last
     expect:
@@ -28,6 +29,7 @@ cases:
 
   - id: EV-REPLAY-003
     name: flask 任务回放最后一轮（turn=last）
+    run_file: test_flask_session_20261219_202115.jsonl  # Task 18 快照固定
     session_id: test_flask_session
     turn: last
     expect:
